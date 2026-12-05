@@ -12,31 +12,13 @@ pub fn insert_strategy_states(
         return Ok(());
     }
     ensure_strategy_state_table(config)?;
-    let min_date = rows
-        .iter()
-        .map(|row| row.date)
-        .min()
-        .context("missing min strategy state date")?;
-    let max_date = rows
-        .iter()
-        .map(|row| row.date)
-        .max()
-        .context("missing max strategy state date")?;
-    let scopes = rows
-        .iter()
-        .map(|row| row.scope.clone())
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .map(|scope| format!("'{}'", escape_sql_string(&scope)))
-        .collect::<Vec<_>>()
-        .join(",");
-    execute_clickhouse_query(
-        config,
-        &format!(
-            "ALTER TABLE quant.strategy_state DELETE WHERE scope IN ({}) AND date BETWEEN '{}' AND '{}'",
-            scopes, min_date, max_date
-        ),
-    )?;
+
+    // L0.1: append-only. Recomputation no longer deletes the previous history;
+    // readers select the latest `computed_at` per (scope, date). This is what
+    // makes "what did the system say on date X" answerable after a rebuild.
+    let computed_at = chrono::Utc::now();
+    let computed_at_text = computed_at.format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+    let run_id = format!("ss-{}", computed_at.format("%Y%m%d%H%M%S%.3f"));
 
     let payload = rows
         .iter()
@@ -48,6 +30,8 @@ pub fn insert_strategy_states(
                 "state_score": row.state_score,
                 "transition_reason": row.transition_reason,
                 "recommended_position_pct": row.recommended_position_pct,
+                "computed_at": computed_at_text,
+                "run_id": run_id,
             })
         })
         .map(|row| serde_json::to_string(&row))
@@ -85,7 +69,7 @@ pub fn fetch_latest_strategy_state_on_or_before(
 ) -> Result<Option<StrategyStateSnapshot>> {
     ensure_strategy_state_table(config)?;
     let query = format!(
-        "SELECT date,scope,state,state_score,transition_reason,recommended_position_pct FROM quant.strategy_state WHERE scope = '{}' AND date <= '{}' ORDER BY date DESC LIMIT 1 FORMAT JSONEachRow",
+        "SELECT date,scope,state,state_score,transition_reason,recommended_position_pct FROM quant.strategy_state WHERE scope = '{}' AND date <= '{}' ORDER BY date DESC, computed_at DESC LIMIT 1 FORMAT JSONEachRow",
         scope.as_str(), report_date
     );
     let body = fetch_clickhouse_text(config, &query)?;
@@ -104,7 +88,7 @@ pub fn fetch_strategy_states_for_scope(
 ) -> Result<Vec<StrategyStateSnapshot>> {
     ensure_strategy_state_table(config)?;
     let query = format!(
-        "SELECT date,scope,state,state_score,transition_reason,recommended_position_pct FROM quant.strategy_state WHERE scope = '{}' ORDER BY date FORMAT JSONEachRow",
+        "SELECT date,scope,state,state_score,transition_reason,recommended_position_pct FROM quant.strategy_state WHERE scope = '{}' ORDER BY date, computed_at DESC LIMIT 1 BY date FORMAT JSONEachRow",
         escape_sql_string(scope.as_str())
     );
     let body = fetch_clickhouse_text(config, &query)?;

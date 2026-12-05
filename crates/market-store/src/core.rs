@@ -214,7 +214,17 @@ pub fn ensure_environment_snapshot_table(config: &StorageConfig) -> Result<()> {
 pub fn ensure_strategy_state_table(config: &StorageConfig) -> Result<()> {
     execute_clickhouse_query(
         config,
-        "CREATE TABLE IF NOT EXISTS quant.strategy_state (date Date,scope LowCardinality(String),state LowCardinality(String),state_score Float64,transition_reason String,recommended_position_pct Float64,updated_at DateTime DEFAULT now()) ENGINE = MergeTree PARTITION BY toYYYYMM(date) ORDER BY (scope, date)",
+        "CREATE TABLE IF NOT EXISTS quant.strategy_state (date Date,scope LowCardinality(String),state LowCardinality(String),state_score Float64,transition_reason String,recommended_position_pct Float64,updated_at DateTime DEFAULT now(),computed_at DateTime64(3) DEFAULT toDateTime64('1970-01-01 00:00:00', 3),run_id String DEFAULT '') ENGINE = MergeTree PARTITION BY toYYYYMM(date) ORDER BY (scope, date)",
+    )?;
+    // L0.1: append-only versioning. Existing rows keep the epoch sentinel so any
+    // newly written row wins the "latest version" tie-break.
+    execute_clickhouse_query(
+        config,
+        "ALTER TABLE quant.strategy_state ADD COLUMN IF NOT EXISTS computed_at DateTime64(3) DEFAULT toDateTime64('1970-01-01 00:00:00', 3)",
+    )?;
+    execute_clickhouse_query(
+        config,
+        "ALTER TABLE quant.strategy_state ADD COLUMN IF NOT EXISTS run_id String DEFAULT ''",
     )
 }
 
