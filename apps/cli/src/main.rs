@@ -23,6 +23,12 @@ impl From<ReportScopeArg> for app_service::ReportScope {
     }
 }
 
+fn parse_state_policy(value: &str) -> Result<core_domain::StatePolicy, String> {
+    core_domain::GateProfile::from_name(value)
+        .map(core_domain::StatePolicy::new)
+        .ok_or_else(|| format!("unknown state policy '{value}'; expected one of: t1, t2, t3"))
+}
+
 #[derive(Debug, Subcommand)]
 enum ResearchCommand {
     /// SRD (Signal-Regime Divergence): observation tool
@@ -330,6 +336,10 @@ enum Command {
         scope: ReportScopeArg,
         #[arg(long, default_value_t = false)]
         use_state_sizing: bool,
+        /// Execution policy when state sizing is enabled: t1 (no gate),
+        /// t2 (weak, default), t3 (legacy strong清仓式).
+        #[arg(long, default_value = "t2", value_parser = parse_state_policy)]
+        state_policy: core_domain::StatePolicy,
         #[arg(long)]
         max_drawdown: Option<f64>,
     },
@@ -476,8 +486,8 @@ fn main() -> Result<()> {
         Command::RotationRanking { date, scope } => commands::audit::handle_rotation_ranking(&context, date, scope)?,
         Command::DashboardSnapshot { date, scope } => commands::dashboard::handle_dashboard_snapshot(&context, date, scope)?,
         Command::DashboardDates { scope } => commands::dashboard::handle_dashboard_dates(&context, scope)?,
-        Command::RunBacktest { initial_capital, max_holdings, fee_rate, slippage_rate, scope, use_state_sizing, max_drawdown } => {
-            commands::backtest::handle_run_backtest(&context, initial_capital, max_holdings, fee_rate, slippage_rate, scope, use_state_sizing, max_drawdown)?
+        Command::RunBacktest { initial_capital, max_holdings, fee_rate, slippage_rate, scope, use_state_sizing, state_policy, max_drawdown } => {
+            commands::backtest::handle_run_backtest(&context, initial_capital, max_holdings, fee_rate, slippage_rate, scope, use_state_sizing, state_policy, max_drawdown)?
         }
         Command::SyncAndExport { date, scope, to, run_backtests } => commands::dashboard::handle_sync_and_export(&context, date, scope, to, run_backtests, cli.quiet)?,
 

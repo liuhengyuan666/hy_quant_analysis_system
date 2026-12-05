@@ -2021,6 +2021,7 @@ impl AppContext {
         slippage_rate: f64,
         scope: ReportScope,
         use_strategy_state: bool,
+        state_policy: core_domain::StatePolicy,
         drawdown_limit_pct: Option<f64>,
     ) -> Result<BacktestRunSummary> {
         let instruments = self.instruments_for_scope(scope)?;
@@ -2050,6 +2051,7 @@ impl AppContext {
             signal_scope: scope.to_string(),
             regime_basis_scope: scope.to_string(),
             use_strategy_state,
+            state_policy,
             drawdown_limit_pct,
         };
         let strategy_states = if config.use_strategy_state {
@@ -2090,7 +2092,18 @@ impl AppContext {
     pub fn refresh_backtests_for_standard_scopes(&self) -> Result<Vec<BacktestRunSummary>> {
         [ReportScope::Global, ReportScope::Cn, ReportScope::Hk]
             .into_iter()
-            .map(|scope| self.run_backtest(1_000_000.0, 3, 0.001, 0.0005, scope, false, None))
+            .map(|scope| {
+                self.run_backtest(
+                    1_000_000.0,
+                    3,
+                    0.001,
+                    0.0005,
+                    scope,
+                    false,
+                    core_domain::StatePolicy::default(),
+                    None,
+                )
+            })
             .collect()
     }
 
@@ -5289,7 +5302,10 @@ impl AppContext {
 
     /// TASK-120: Execution Layer — Preclose analysis (Pattern Library filter)
     ///
-    /// Candidate filter: signal >= Buy AND state != NO_TRADE
+    /// Candidate filter: signal >= Buy, ranked by `final_score`, capped at the
+    /// shared execution policy's `max_holdings` (G3, default T2 weak gate).
+    /// The policy only limits *new entries*; it never liquidates an existing
+    /// position — exits stay signal-driven, exactly like the backtest.
     /// Real-time data: Tencent API snapshot
     /// Output: ExecutionDecision list (BuyNow / Wait / NoChase / Reduce / Skip)
     pub fn analyze_preclose(
@@ -5297,7 +5313,9 @@ impl AppContext {
         scope: ReportScope,
     ) -> Result<Vec<execution_engine::ExecutionDecision>> {
         use execution_engine::types::{ExecutionDecision, SkipReason};
-        use core_domain::{SignalLabel, StrategyState};
+        use core_domain::SignalLabel;
+
+        const LIVE_MAX_HOLDINGS: usize = 3;
 
         // 1. Determine latest available date for this scope
         let available_dates = self.dashboard_available_dates_for_scope(scope)?;
@@ -5305,19 +5323,18 @@ impl AppContext {
             return Ok(vec![]);
         };
 
-        // 2. Load strategy state (hard gate)
+        // 2. Resolve the shared execution policy for the current state.
+        //    G3: same numbers as `run-backtest --use-state-sizing`.
         let strategy_state = market_store::fetch_latest_strategy_state_on_or_before(
             &self.storage,
             latest_date,
             scope,
         )?;
-
-        if let Some(ref state) = strategy_state {
-            if state.state == StrategyState::NoTrade {
-                // All candidates skip due to state gate
-                return Ok(vec![]);
-            }
-        }
+        let policy = core_domain::StatePolicy::default();
+        let limits = match strategy_state.as_ref() {
+            Some(state) => policy.limits(&state.state, LIVE_MAX_HOLDINGS),
+            None => core_domain::StateLimits::unconstrained(LIVE_MAX_HOLDINGS),
+        };
 
         // 3. Load signals for the latest date
         let signals = market_store::fetch_signal_snapshots_for_date_with_scope(
@@ -5326,8 +5343,8 @@ impl AppContext {
             scope,
         )?;
 
-        // 4. Filter candidates: signal >= Buy
-        let candidates: Vec<_> = signals
+        // 4. Filter candidates: signal >= Buy, best score first, capped by policy
+        let mut candidates: Vec<_> = signals
             .into_iter()
             .filter(|s| {
                 matches!(
@@ -5336,6 +5353,13 @@ impl AppContext {
                 )
             })
             .collect();
+        candidates.sort_by(|left, right| {
+            right
+                .final_score
+                .total_cmp(&left.final_score)
+                .then_with(|| left.symbol.cmp(&right.symbol))
+        });
+        candidates.truncate(limits.max_holdings);
 
         if candidates.is_empty() {
             return Ok(vec![]);

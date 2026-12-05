@@ -10,6 +10,7 @@ pub fn handle_run_backtest(
     slippage_rate: f64,
     scope: ReportScopeArg,
     use_state_sizing: bool,
+    state_policy: core_domain::StatePolicy,
     max_drawdown: Option<f64>,
 ) -> Result<()> {
     let result = context.run_backtest(
@@ -19,6 +20,7 @@ pub fn handle_run_backtest(
         slippage_rate,
         scope.into(),
         use_state_sizing,
+        state_policy,
         max_drawdown,
     )?;
     println!("{}", serde_json::to_string_pretty(&result)?);
