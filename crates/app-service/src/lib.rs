@@ -2089,6 +2089,12 @@ impl AppContext {
         })
     }
 
+    /// Refresh the standard backtests used by the dashboard.
+    ///
+    /// Runs **with** the shared execution policy enabled (default T2 weak gate)
+    /// so the dashboard measures the same strategy the daily advice follows.
+    /// Before G3 this was hardcoded to `use_strategy_state=false`, which is why
+    /// the published CAGR/Sharpe described an ungated strategy nobody traded.
     pub fn refresh_backtests_for_standard_scopes(&self) -> Result<Vec<BacktestRunSummary>> {
         [ReportScope::Global, ReportScope::Cn, ReportScope::Hk]
             .into_iter()
@@ -2099,7 +2105,7 @@ impl AppContext {
                     0.001,
                     0.0005,
                     scope,
-                    false,
+                    true,
                     core_domain::StatePolicy::default(),
                     None,
                 )
