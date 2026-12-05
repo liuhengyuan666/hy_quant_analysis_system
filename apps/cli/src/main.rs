@@ -192,6 +192,11 @@ enum Command {
         #[arg(long, value_enum, default_value_t = ReportScopeArg::Global)]
         scope: ReportScopeArg,
     },
+    /// L4 focus-symbol scenario pack (markdown)
+    FocusScenarios {
+        #[arg(long, value_enum, default_value_t = ReportScopeArg::Cn)]
+        scope: ReportScopeArg,
+    },
     /// Export daily report
     DailyReport {
         #[arg(long)]
@@ -431,6 +436,9 @@ fn main() -> Result<()> {
         // Daily pipeline
         Command::MarketRefresh { to, scope, run_backtests } => commands::pipeline::handle_refresh_all(&context, to, scope, run_backtests, cli.quiet)?,
         Command::DailyAnalysis { scope } => commands::pipeline::handle_daily_analysis(&context, scope, cli.quiet)?,
+        Command::FocusScenarios { scope } => {
+            println!("{}", context.focus_scenarios_markdown(scope.into())?)
+        }
         Command::DailyReport { date, scope, concise } => commands::dashboard::handle_export_report(&context, date, scope, concise)?,
 
         // Deep analysis
