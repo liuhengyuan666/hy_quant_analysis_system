@@ -12,31 +12,11 @@ pub fn insert_market_regimes(config: &StorageConfig, rows: &[MarketRegimeSnapsho
         config,
         "ALTER TABLE quant.market_regime ADD COLUMN IF NOT EXISTS macro_as_of_date Date DEFAULT date AFTER date",
     )?;
-    let min_date = rows
-        .iter()
-        .map(|row| row.date)
-        .min()
-        .context("missing min regime date")?;
-    let max_date = rows
-        .iter()
-        .map(|row| row.date)
-        .max()
-        .context("missing max regime date")?;
-    let scopes = rows
-        .iter()
-        .map(|row| row.market.clone())
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .map(|scope| format!("'{}'", escape_sql_string(&scope)))
-        .collect::<Vec<_>>()
-        .join(",");
-    execute_clickhouse_query(
-        config,
-        &format!(
-            "ALTER TABLE quant.market_regime DELETE WHERE market IN ({}) AND date BETWEEN '{}' AND '{}'",
-            scopes, min_date, max_date
-        ),
-    )?;
+    ensure_market_regime_version_columns(config)?;
+    // L0.1b: append-only. Readers collapse to the newest computed_at.
+    let now = chrono::Utc::now();
+    let computed_at_text = now.format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+    let run_id = format!("regime-{}", now.format("%Y%m%d%H%M%S%.3f"));
 
     let payload = rows
         .iter()
@@ -49,6 +29,8 @@ pub fn insert_market_regimes(config: &StorageConfig, rows: &[MarketRegimeSnapsho
                 "liquidity_score": row.liquidity_score,
                 "risk_score": row.risk_score,
                 "regime_label": row.regime_label,
+                "computed_at": computed_at_text,
+                "run_id": run_id,
             })
         })
         .map(|row| serde_json::to_string(&row))
@@ -80,7 +62,8 @@ pub fn insert_market_regimes(config: &StorageConfig, rows: &[MarketRegimeSnapsho
 }
 
 pub fn fetch_market_regimes(config: &StorageConfig) -> Result<Vec<MarketRegimeSnapshot>> {
-    let query = "SELECT date,macro_as_of_date,market,trend_score,liquidity_score,risk_score,regime_label FROM quant.market_regime ORDER BY date FORMAT JSONEachRow";
+    ensure_market_regime_version_columns(config)?;
+    let query = "SELECT date,macro_as_of_date,market,trend_score,liquidity_score,risk_score,regime_label FROM quant.market_regime ORDER BY date, computed_at DESC LIMIT 1 BY market, date FORMAT JSONEachRow";
     let url = format!(
         "{}?database={}&query={}",
         config.clickhouse_url,
@@ -118,8 +101,9 @@ pub fn fetch_latest_market_regime_on_or_before(
     report_date: NaiveDate,
     scope: AnalysisScope,
 ) -> Result<Option<MarketRegimeSnapshot>> {
+    ensure_market_regime_version_columns(config)?;
     let query = format!(
-        "SELECT date,macro_as_of_date,market,trend_score,liquidity_score,risk_score,regime_label FROM quant.market_regime WHERE market = '{}' AND date <= '{}' ORDER BY date DESC LIMIT 1 FORMAT JSONEachRow",
+        "SELECT date,macro_as_of_date,market,trend_score,liquidity_score,risk_score,regime_label FROM quant.market_regime WHERE market = '{}' AND date <= '{}' ORDER BY date DESC, computed_at DESC LIMIT 1 FORMAT JSONEachRow",
         scope.as_str(), report_date
     );
     let body = fetch_clickhouse_text(config, &query)?;
@@ -136,6 +120,7 @@ pub fn fetch_latest_market_regime_date_for_scope(
     config: &StorageConfig,
     scope: AnalysisScope,
 ) -> Result<Option<NaiveDate>> {
+    ensure_market_regime_version_columns(config)?;
     fetch_max_date_for_table_with_filter(config, "market_regime", "market", scope.as_str())
 }
 

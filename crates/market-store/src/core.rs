@@ -247,7 +247,49 @@ pub fn ensure_signal_snapshot_provenance_columns(config: &StorageConfig) -> Resu
     execute_clickhouse_query(
         config,
         "ALTER TABLE quant.signal_snapshot ADD COLUMN IF NOT EXISTS regime_basis_scope LowCardinality(String) DEFAULT 'GLOBAL'",
+    )?;
+    execute_clickhouse_query(
+        config,
+        "ALTER TABLE quant.signal_snapshot ADD COLUMN IF NOT EXISTS computed_at DateTime64(3) DEFAULT toDateTime64('1970-01-01 00:00:00', 3)",
+    )?;
+    execute_clickhouse_query(
+        config,
+        "ALTER TABLE quant.signal_snapshot ADD COLUMN IF NOT EXISTS run_id String DEFAULT ''",
     )
+}
+
+/// L0.1: market_regime is append-only too; older tables get the columns lazily.
+pub fn ensure_market_regime_version_columns(config: &StorageConfig) -> Result<()> {
+    execute_clickhouse_query(
+        config,
+        "ALTER TABLE quant.market_regime ADD COLUMN IF NOT EXISTS computed_at DateTime64(3) DEFAULT toDateTime64('1970-01-01 00:00:00', 3)",
+    )?;
+    execute_clickhouse_query(
+        config,
+        "ALTER TABLE quant.market_regime ADD COLUMN IF NOT EXISTS run_id String DEFAULT ''",
+    )
+}
+
+/// Source expression for aggregate queries over versioned tables.
+///
+/// Append-only writes keep every recomputation, so a naive `count()` would
+/// double after each rebuild. Collapse to the newest `computed_at` first.
+fn versioned_source(table_name: &str) -> String {
+    match table_name {
+        "strategy_state" => {
+            "(SELECT * FROM quant.strategy_state ORDER BY computed_at DESC LIMIT 1 BY scope, date) AS t"
+                .to_string()
+        }
+        "signal_snapshot" => {
+            "(SELECT * FROM quant.signal_snapshot ORDER BY computed_at DESC LIMIT 1 BY analysis_scope, date, symbol) AS t"
+                .to_string()
+        }
+        "market_regime" => {
+            "(SELECT * FROM quant.market_regime ORDER BY computed_at DESC LIMIT 1 BY market, date) AS t"
+                .to_string()
+        }
+        other => format!("quant.{other}"),
+    }
 }
 
 pub fn ensure_backtest_run_provenance_columns(config: &StorageConfig) -> Result<()> {
@@ -304,7 +346,8 @@ pub fn fetch_max_date_for_table_with_filter(
     filter_value: &str,
 ) -> Result<Option<NaiveDate>> {
     let query = format!(
-        "SELECT count() AS row_count, max(date) AS max_date FROM quant.{table_name} WHERE {filter_column} = '{}' FORMAT JSONEachRow",
+        "SELECT count() AS row_count, max(date) AS max_date FROM {} WHERE {filter_column} = '{}' FORMAT JSONEachRow",
+        versioned_source(table_name),
         escape_sql_string(filter_value)
     );
     let body = fetch_clickhouse_text(config, &query)?;
@@ -329,7 +372,8 @@ fn max_date_with_filter_on_or_before_query(
     cutoff: NaiveDate,
 ) -> String {
     format!(
-        "SELECT count() AS row_count, max(date) AS max_date FROM quant.{table_name} WHERE {filter_column} = '{}' AND date <= '{cutoff}' FORMAT JSONEachRow",
+        "SELECT count() AS row_count, max(date) AS max_date FROM {} WHERE {filter_column} = '{}' AND date <= '{cutoff}' FORMAT JSONEachRow",
+        versioned_source(table_name),
         escape_sql_string(filter_value)
     )
 }
@@ -370,8 +414,8 @@ pub fn fetch_distinct_entity_count_for_date_with_filter(
 
 pub fn fetch_max_date_for_table(config: &StorageConfig, table_name: &str) -> Result<Option<NaiveDate>> {
     let query = format!(
-        "SELECT count() AS row_count, max(date) AS max_date FROM quant.{} FORMAT JSONEachRow",
-        table_name
+        "SELECT count() AS row_count, max(date) AS max_date FROM {} FORMAT JSONEachRow",
+        versioned_source(table_name)
     );
     let body = fetch_clickhouse_text(config, &query)?;
     let Some(line) = body.lines().find(|line| !line.trim().is_empty()) else {
@@ -390,7 +434,8 @@ pub fn fetch_max_date_for_table(config: &StorageConfig, table_name: &str) -> Res
 
 fn max_date_on_or_before_query(table_name: &str, cutoff: NaiveDate) -> String {
     format!(
-        "SELECT count() AS row_count, max(date) AS max_date FROM quant.{table_name} WHERE date <= '{cutoff}' FORMAT JSONEachRow"
+        "SELECT count() AS row_count, max(date) AS max_date FROM {} WHERE date <= '{cutoff}' FORMAT JSONEachRow",
+        versioned_source(table_name)
     )
 }
 
@@ -428,7 +473,7 @@ mod tests {
 
         assert_eq!(
             max_date_on_or_before_query("signal_snapshot", cutoff),
-            "SELECT count() AS row_count, max(date) AS max_date FROM quant.signal_snapshot WHERE date <= '2026-03-30' FORMAT JSONEachRow"
+            "SELECT count() AS row_count, max(date) AS max_date FROM (SELECT * FROM quant.signal_snapshot ORDER BY computed_at DESC LIMIT 1 BY analysis_scope, date, symbol) AS t WHERE date <= '2026-03-30' FORMAT JSONEachRow"
         );
     }
 
@@ -443,7 +488,7 @@ mod tests {
                 "H'K",
                 cutoff,
             ),
-            "SELECT count() AS row_count, max(date) AS max_date FROM quant.market_regime WHERE market = 'H\\'K' AND date <= '2026-03-30' FORMAT JSONEachRow"
+            "SELECT count() AS row_count, max(date) AS max_date FROM (SELECT * FROM quant.market_regime ORDER BY computed_at DESC LIMIT 1 BY market, date) AS t WHERE market = 'H\\'K' AND date <= '2026-03-30' FORMAT JSONEachRow"
         );
     }
 
