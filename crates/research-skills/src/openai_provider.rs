@@ -109,3 +109,49 @@ impl LlmProvider for OpenAiProvider {
         Ok(content)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_request() -> async_openai::types::chat::CreateChatCompletionRequest {
+        CreateChatCompletionRequestArgs::default()
+            .model("deepseek-flash")
+            .build()
+            .expect("builder should accept model-only request")
+    }
+
+    /// DeepSeek enables thinking by default, so an omitted `thinking` field means
+    /// "enabled". The provider must therefore *always* send an explicit value.
+    #[test]
+    fn default_request_explicitly_sends_thinking_disabled() {
+        let wrapped = ChatRequestWithThinking {
+            base: base_request(),
+            thinking: Some(ThinkingConfig { kind: "disabled" }),
+        };
+        let value = serde_json::to_value(&wrapped).expect("serialises");
+        assert_eq!(
+            value["thinking"]["type"], "disabled",
+            "omitting the field would let DeepSeek fall back to thinking=on: {value}"
+        );
+    }
+
+    #[test]
+    fn opting_in_sends_thinking_enabled() {
+        let wrapped = ChatRequestWithThinking {
+            base: base_request(),
+            thinking: Some(ThinkingConfig { kind: "enabled" }),
+        };
+        let value = serde_json::to_value(&wrapped).expect("serialises");
+        assert_eq!(value["thinking"]["type"], "enabled");
+    }
+
+    /// Documents why the provider never passes `None`: it would be skipped and
+    /// the API would run with thinking on.
+    #[test]
+    fn skipped_field_would_be_absent() {
+        let wrapped = ChatRequestWithThinking { base: base_request(), thinking: None };
+        let value = serde_json::to_value(&wrapped).expect("serialises");
+        assert!(value.get("thinking").is_none());
+    }
+}
