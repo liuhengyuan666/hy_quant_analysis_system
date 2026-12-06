@@ -5,11 +5,26 @@ use async_openai::types::chat::{
     CreateChatCompletionRequestArgs,
 };
 use async_openai::Client;
+use serde::Serialize;
 use async_trait::async_trait;
 
 use super::provider::{LlmCallConfig, LlmProvider};
 
 /// OpenAI-compatible LLM provider (supports OpenAI, DeepSeek, and other OpenAI-compatible APIs)
+#[derive(Serialize)]
+struct ThinkingConfig {
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+#[derive(Serialize)]
+struct ChatRequestWithThinking {
+    #[serde(flatten)]
+    base: async_openai::types::chat::CreateChatCompletionRequest,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking: Option<ThinkingConfig>,
+}
+
 pub struct OpenAiProvider {
     client: Client<OpenAIConfig>,
     model: String,
@@ -68,9 +83,17 @@ impl LlmProvider for OpenAiProvider {
             .build()
             .map_err(|e| anyhow::anyhow!("failed to build chat completion request: {e}"))?;
 
+        // DeepSeek V4.x enables thinking by default, which ignores temperature
+        // and consumes max_tokens. byot lets us set it explicitly.
+        let wrapped = ChatRequestWithThinking {
+            base: request,
+            thinking: Some(ThinkingConfig {
+                kind: if config.thinking.unwrap_or(false) { "enabled" } else { "disabled" },
+            }),
+        };
         let response = tokio::time::timeout(
             std::time::Duration::from_secs(self.timeout_secs),
-            self.client.chat().create(request),
+            self.client.chat().create_byot::<_, async_openai::types::chat::CreateChatCompletionResponse>(&wrapped),
         )
         .await
         .map_err(|_| anyhow::anyhow!("LLM API call timed out after {}s", self.timeout_secs))?

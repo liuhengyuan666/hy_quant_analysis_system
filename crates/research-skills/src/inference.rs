@@ -16,6 +16,7 @@ impl InferenceConfig {
         LlmCallConfig {
             temperature: self.temperature,
             max_tokens: self.max_tokens,
+            thinking: None,
             seed: self.seed,
         }
     }
