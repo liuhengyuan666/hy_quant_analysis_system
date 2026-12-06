@@ -4746,6 +4746,7 @@ impl AppContext {
         action: &str,
         scope: ReportScope,
         adversarial_override: Option<core_domain::InjectLevel>,
+        thinking_override: Option<bool>,
     ) -> anyhow::Result<serde_json::Value> {
         // 1. Build snapshot context
         let snapshot = self.dashboard_snapshot_with_scope(None, scope)?;
@@ -4782,6 +4783,10 @@ impl AppContext {
             temperature: resolved_cfg.temperature,
             seed: resolved_cfg.seed,
             max_tokens: resolved_cfg.max_tokens,
+            // The adversarial lens runs once a day and benefits from thinking;
+            // every other persona stays fast (temperature actually applies).
+            thinking: thinking_override
+                .or_else(|| (action == "market_adversarial_lens").then_some(true)),
         };
         let api_key: Option<String> = if let Some(ref key) = resolved_cfg.api_key {
             if !key.is_empty() {

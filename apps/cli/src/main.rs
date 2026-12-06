@@ -272,6 +272,9 @@ enum Command {
         action: String,
         #[arg(long, value_parser = ["full", "standard", "compact", "none"], help = "Override shared adversarial background inject level for this call")]
         adversarial: Option<String>,
+        /// Override thinking mode for this call only: on | off
+        #[arg(long, value_parser = ["on", "off"])]
+        thinking: Option<String>,
     },
 
     // ── Advanced research (visible in --help) ─────────────────────────
@@ -463,7 +466,7 @@ fn main() -> Result<()> {
         Command::HistoricalReplay { scope, from, to, output_dir } => commands::research::handle_historical_replay(&context, scope, from, to, output_dir)?,
 
         // LLM
-        Command::LlmAnalyze { scope, action, adversarial } => commands::llm::handle_llm_analyze(&context, scope, action, adversarial, cli.quiet)?,
+        Command::LlmAnalyze { scope, action, adversarial, thinking } => commands::llm::handle_llm_analyze(&context, scope, action, adversarial, thinking, cli.quiet)?,
 
         // Research subcommands
         Command::Research(cmd) => match cmd {
