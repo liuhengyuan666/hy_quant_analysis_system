@@ -191,11 +191,17 @@ enum Command {
     DailyAnalysis {
         #[arg(long, value_enum, default_value_t = ReportScopeArg::Global)]
         scope: ReportScopeArg,
+        /// Append the L4 one-page scenario pack (state + constraints + rows)
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        markdown: bool,
     },
     /// L4 focus-symbol scenario pack (markdown)
     FocusScenarios {
         #[arg(long, value_enum, default_value_t = ReportScopeArg::Cn)]
         scope: ReportScopeArg,
+        /// Emit the markdown block instead of JSON (default: markdown)
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        markdown: bool,
     },
     /// Export daily report
     DailyReport {
@@ -435,8 +441,13 @@ fn main() -> Result<()> {
 
         // Daily pipeline
         Command::MarketRefresh { to, scope, run_backtests } => commands::pipeline::handle_refresh_all(&context, to, scope, run_backtests, cli.quiet)?,
-        Command::DailyAnalysis { scope } => commands::pipeline::handle_daily_analysis(&context, scope, cli.quiet)?,
-        Command::FocusScenarios { scope } => {
+        Command::DailyAnalysis { scope, markdown } => {
+            commands::pipeline::handle_daily_analysis(&context, scope, cli.quiet)?;
+            if markdown {
+                println!("{}", context.focus_scenarios_markdown(scope.into())?);
+            }
+        }
+        Command::FocusScenarios { scope, .. } => {
             println!("{}", context.focus_scenarios_markdown(scope.into())?)
         }
         Command::DailyReport { date, scope, concise } => commands::dashboard::handle_export_report(&context, date, scope, concise)?,
