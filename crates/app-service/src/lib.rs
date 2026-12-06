@@ -2021,6 +2021,7 @@ impl AppContext {
         slippage_rate: f64,
         scope: ReportScope,
         use_strategy_state: bool,
+        state_policy: core_domain::StatePolicy,
         drawdown_limit_pct: Option<f64>,
     ) -> Result<BacktestRunSummary> {
         let instruments = self.instruments_for_scope(scope)?;
@@ -2050,6 +2051,7 @@ impl AppContext {
             signal_scope: scope.to_string(),
             regime_basis_scope: scope.to_string(),
             use_strategy_state,
+            state_policy,
             drawdown_limit_pct,
         };
         let strategy_states = if config.use_strategy_state {
@@ -2087,10 +2089,27 @@ impl AppContext {
         })
     }
 
+    /// Refresh the standard backtests used by the dashboard.
+    ///
+    /// Runs **with** the shared execution policy enabled (default T2 weak gate)
+    /// so the dashboard measures the same strategy the daily advice follows.
+    /// Before G3 this was hardcoded to `use_strategy_state=false`, which is why
+    /// the published CAGR/Sharpe described an ungated strategy nobody traded.
     pub fn refresh_backtests_for_standard_scopes(&self) -> Result<Vec<BacktestRunSummary>> {
         [ReportScope::Global, ReportScope::Cn, ReportScope::Hk]
             .into_iter()
-            .map(|scope| self.run_backtest(1_000_000.0, 3, 0.001, 0.0005, scope, false, None))
+            .map(|scope| {
+                self.run_backtest(
+                    1_000_000.0,
+                    3,
+                    0.001,
+                    0.0005,
+                    scope,
+                    true,
+                    core_domain::StatePolicy::default(),
+                    None,
+                )
+            })
             .collect()
     }
 
@@ -5289,7 +5308,10 @@ impl AppContext {
 
     /// TASK-120: Execution Layer — Preclose analysis (Pattern Library filter)
     ///
-    /// Candidate filter: signal >= Buy AND state != NO_TRADE
+    /// Candidate filter: signal >= Buy, ranked by `final_score`, capped at the
+    /// shared execution policy's `max_holdings` (G3, default T2 weak gate).
+    /// The policy only limits *new entries*; it never liquidates an existing
+    /// position — exits stay signal-driven, exactly like the backtest.
     /// Real-time data: Tencent API snapshot
     /// Output: ExecutionDecision list (BuyNow / Wait / NoChase / Reduce / Skip)
     pub fn analyze_preclose(
@@ -5297,7 +5319,9 @@ impl AppContext {
         scope: ReportScope,
     ) -> Result<Vec<execution_engine::ExecutionDecision>> {
         use execution_engine::types::{ExecutionDecision, SkipReason};
-        use core_domain::{SignalLabel, StrategyState};
+        use core_domain::SignalLabel;
+
+        const LIVE_MAX_HOLDINGS: usize = 3;
 
         // 1. Determine latest available date for this scope
         let available_dates = self.dashboard_available_dates_for_scope(scope)?;
@@ -5305,19 +5329,18 @@ impl AppContext {
             return Ok(vec![]);
         };
 
-        // 2. Load strategy state (hard gate)
+        // 2. Resolve the shared execution policy for the current state.
+        //    G3: same numbers as `run-backtest --use-state-sizing`.
         let strategy_state = market_store::fetch_latest_strategy_state_on_or_before(
             &self.storage,
             latest_date,
             scope,
         )?;
-
-        if let Some(ref state) = strategy_state {
-            if state.state == StrategyState::NoTrade {
-                // All candidates skip due to state gate
-                return Ok(vec![]);
-            }
-        }
+        let policy = core_domain::StatePolicy::default();
+        let limits = match strategy_state.as_ref() {
+            Some(state) => policy.limits(&state.state, LIVE_MAX_HOLDINGS),
+            None => core_domain::StateLimits::unconstrained(LIVE_MAX_HOLDINGS),
+        };
 
         // 3. Load signals for the latest date
         let signals = market_store::fetch_signal_snapshots_for_date_with_scope(
@@ -5326,8 +5349,8 @@ impl AppContext {
             scope,
         )?;
 
-        // 4. Filter candidates: signal >= Buy
-        let candidates: Vec<_> = signals
+        // 4. Filter candidates: signal >= Buy, best score first, capped by policy
+        let mut candidates: Vec<_> = signals
             .into_iter()
             .filter(|s| {
                 matches!(
@@ -5336,6 +5359,13 @@ impl AppContext {
                 )
             })
             .collect();
+        candidates.sort_by(|left, right| {
+            right
+                .final_score
+                .total_cmp(&left.final_score)
+                .then_with(|| left.symbol.cmp(&right.symbol))
+        });
+        candidates.truncate(limits.max_holdings);
 
         if candidates.is_empty() {
             return Ok(vec![]);
@@ -7082,5 +7112,141 @@ mod tests {
         assert!(markdown.contains("does not provide buy/sell recommendations"));
         assert!(!markdown.contains("Buy"));
         assert!(!markdown.contains("Sell"));
+    }
+}
+
+impl AppContext {
+    /// L4: one-page focus-symbol scenario pack (markdown).
+    ///
+    /// Sections: market state + constraint summary / up to 10 scenario rows /
+    /// one-line note for unmapped active funds. Deterministic, no LLM.
+    pub fn focus_scenarios_markdown(&self, scope: ReportScope) -> Result<String> {
+        use core_domain::l4::{build_scenario, check_constraints, focus_symbols, render_markdown, FocusCandidate, PositionClass, ScenarioInput, WeightedHolding};
+        use core_domain::{AssetType, MappingQuality};
+
+        let dates = self.dashboard_available_dates_for_scope(scope)?;
+        let Some(date) = dates.first().copied() else {
+            return Ok("无可用日期\n".to_string());
+        };
+        let signals = market_store::fetch_signal_snapshots_for_date_with_scope(&self.storage, date, scope)?;
+        let state = market_store::fetch_latest_strategy_state_on_or_before(&self.storage, date, scope)?;
+        let policy = core_domain::StatePolicy::default();
+        let limits = state.as_ref().map(|s| policy.limits(&s.state, 3));
+        let slots = limits.map(|l| l.max_holdings).unwrap_or(3);
+
+        let instrument_names: std::collections::HashMap<String, String> = StorageConfig::project_root()
+            .ok()
+            .and_then(|root| std::fs::read_to_string(root.join("config").join("universe.json")).ok())
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|value| value.get("instruments").and_then(|v| v.as_array()).map(|rows| {
+                rows.iter()
+                    .filter_map(|row| Some((
+                        row.get("symbol")?.as_str()?.to_string(),
+                        row.get("name")?.as_str()?.to_string(),
+                    )))
+                    .collect()
+            }))
+            .unwrap_or_default();
+
+        let portfolio = StorageConfig::project_root()
+            .ok()
+            .and_then(|root| std::fs::read_to_string(root.join("config").join("portfolio.toml")).ok())
+            .and_then(|raw| toml::from_str::<core_domain::PortfolioConfig>(&raw).ok());
+
+        let find_pos = |symbol: &str| {
+            portfolio.as_ref().and_then(|cfg| {
+                cfg.positions.iter().find(|p| {
+                    p.enabled && (p.underlying_symbol == symbol || p.proxy_symbol == symbol)
+                })
+            })
+        };
+
+        let mut candidates: Vec<FocusCandidate> = signals
+            .iter()
+            .map(|s| {
+                let pos = find_pos(&s.symbol);
+                FocusCandidate {
+                    symbol: s.symbol.clone(),
+                    label: s.signal_label.clone(),
+                    score: s.final_score,
+                    held: pos.is_some(),
+                    monitor_only: pos.map(|p| p.monitor_only).unwrap_or(false),
+                }
+            })
+            .collect();
+        let picked = focus_symbols(&mut candidates, 10);
+
+        let mut rows = Vec::new();
+        for symbol in &picked {
+            let Some(sig) = signals.iter().find(|s| &s.symbol == symbol) else { continue };
+            let pos = find_pos(symbol);
+            let class = match pos {
+                None => PositionClass::Empty,
+                Some(p) => PositionClass::from_weight(p.weight),
+            };
+            // cost_basis is a fund NAV; mapped prices are index points or ETF
+            // quotes. Never derive P&L from them — leave it unknown so the
+            // guard degrades to a conditional reminder.
+            let pnl_pct: Option<f64> = None;
+            rows.push(build_scenario(&ScenarioInput {
+                symbol: &sig.symbol,
+                name: pos
+                    .map(|p| p.fund_name.as_str())
+                    .or_else(|| instrument_names.get(&sig.symbol).map(|n| n.as_str()))
+                    .unwrap_or(&sig.symbol),
+                score: sig.final_score,
+                label: sig.signal_label.clone(),
+                state: state.as_ref().map(|s| &s.state),
+                class,
+                pnl_pct,
+                slots_left: Some(slots),
+            }));
+        }
+
+        let mut constraints = Vec::new();
+        if let Some(cfg) = portfolio.as_ref() {
+            let holdings: Vec<WeightedHolding> = cfg
+                .positions
+                .iter()
+                .filter(|p| p.enabled && p.weight.is_some())
+                .map(|p| WeightedHolding {
+                    code: p.fund_code.clone(),
+                    weight: p.weight.unwrap_or(0.0),
+                    theme: p.resolved_theme().to_string(),
+                    hk: p.is_hk(),
+                    days_held: p.purchase_date.map(|d| (date - d).num_days()),
+                })
+                .collect();
+            constraints = check_constraints(&holdings, 20.0, 30.0, 40.0, 7);
+        }
+
+        let state_text = state
+            .as_ref()
+            .map(|s| format!("{:?}", s.state))
+            .unwrap_or_else(|| "无状态".to_string());
+        let exposure = limits.map(|l| l.exposure * 100.0).unwrap_or(100.0);
+        let mut out = String::new();
+        out.push_str(&format!("## 当日市场状态\n- {} {}：{}，按 T2 现算暴露 {:.0}%（名额 {}）\n", scope, date, state_text, exposure, slots));
+        if constraints.is_empty() {
+            out.push_str("- 约束：无冲突（未填权重则不检查占比/费率）\n");
+        } else {
+            for line in &constraints {
+                out.push_str(&format!("- 约束：{}\n", line));
+            }
+        }
+        out.push_str("\n## 焦点标的\n");
+        out.push_str(&render_markdown(&rows));
+        if rows.is_empty() {
+            out.push_str("（今日无焦点标的）\n");
+        }
+        let actives: Vec<&str> = portfolio
+            .as_ref()
+            .map(|cfg| cfg.positions.iter()
+                .filter(|p| p.enabled && p.asset_type == AssetType::Active && p.mapping_quality == MappingQuality::Unmapped)
+                .map(|p| p.fund_name.as_str())
+                .collect())
+            .unwrap_or_default();
+        out.push_str(&format!("\n## 主动基金提示\n- UNMAPPED 主动基金 {} 只：{}（无映射，系统不产生买卖信号；回撤 ≤-15% 仅作观察）\n", actives.len(), actives.join("、")));
+        Ok(out)
     }
 }

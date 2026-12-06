@@ -4,6 +4,7 @@
 //! (`config/portfolio.toml`). NOT consumed by any engine, signal, or
 //! decision path. Parse + validate only; no computation, no I/O.
 
+use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -37,6 +38,50 @@ pub struct Position {
     pub monitor_only: bool,
     #[serde(default)]
     pub enabled: bool,
+    /// Share of the portfolio in percent (0–100). `None` = not synced yet.
+    #[serde(default)]
+    pub weight: Option<f64>,
+    /// Last purchase date, used for the 7-day redemption-fee lock.
+    #[serde(default)]
+    pub purchase_date: Option<NaiveDate>,
+    /// Explicit theme override; when absent the theme is inferred from mapping.
+    #[serde(default)]
+    pub theme: Option<String>,
+}
+
+impl Position {
+    /// Theme used for concentration checks.
+    ///
+    /// Inferred from the mapping (underlying first, then proxy) so it does not
+    /// depend on how the fund happens to be named.
+    pub fn resolved_theme(&self) -> &str {
+        if let Some(theme) = self.theme.as_deref() {
+            return theme;
+        }
+        match self.underlying_symbol.as_str() {
+            "000300" | "000510" => "A_BROAD",
+            "399006" | "000698" | "000688" => "A_GROWTH",
+            "512000" => "BROKER",
+            "HSTECH" => "HK_TECH",
+            "513120" => "HK_MED",
+            "513050" => "HK_INTERNET",
+            "000922" => "DIVIDEND",
+            _ => match self.proxy_symbol.as_str() {
+                "000300" | "000510" => "A_BROAD",
+                "399006" | "000698" | "000688" => "A_GROWTH",
+                "512000" => "BROKER",
+                "HSTECH" => "HK_TECH",
+                "513120" => "HK_MED",
+                "513050" => "HK_INTERNET",
+                "000922" => "DIVIDEND",
+                _ => "OTHER",
+            },
+        }
+    }
+
+    pub fn is_hk(&self) -> bool {
+        self.resolved_theme().starts_with("HK_")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,6 +96,14 @@ impl PortfolioConfig {
     pub fn validate(&self) -> Result<(), String> {
         let mut seen_enabled: Vec<&str> = Vec::new();
         for pos in &self.positions {
+            if let Some(weight) = pos.weight {
+                if !(0.0..=100.0).contains(&weight) {
+                    return Err(format!(
+                        "position {}: weight must be within 0..=100 (got {})",
+                        pos.fund_code, weight
+                    ));
+                }
+            }
             if pos.cost_basis <= 0.0 {
                 return Err(format!(
                     "position {}: cost_basis must be > 0.0 (got {})",
@@ -130,6 +183,9 @@ mod tests {
             cost_basis,
             monitor_only: false,
             enabled: true,
+            weight: None,
+            purchase_date: None,
+            theme: None,
         }
     }
 

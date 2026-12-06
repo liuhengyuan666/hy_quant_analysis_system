@@ -73,6 +73,7 @@ mod tests {
     fn dummy_context() -> ResearchContext {
         ResearchContext {
             version: 1,
+            consensus: None,
             scope: AnalysisScope::Global,
             date: NaiveDate::from_ymd_opt(2026, 7, 8).unwrap(),
             market_state: MarketStateSummary {
