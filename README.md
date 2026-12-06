@@ -149,6 +149,12 @@ cargo run -p quant-cli -- seed-universe
 
 ## 5. 核心命令（RV1）
 
+> **RV2（2026-12）口径更新**
+> - `daily-analysis` 默认在末尾追加一页 **L4 情景包**：当日状态与约束 → ≤10 只焦点标的的「空仓 / 轻仓 / 重仓」三档动作 → 7 只 UNMAPPED 主动基金提示。`--markdown false` 可关闭。
+> - 回测与每日建议统一走 `StatePolicy::default()`（T2 弱门）。看板基线：CN **8.88% / -27.51% / 0.592**（全历史），2020–2026 为 **10.64% / -24.47% / 0.696**；2022 单年 T2 -9.45%，无门 -19.07%。
+> - 腾讯快照不可用时，用 `focus-scenarios --scope cn` 降级获取同一页（只读库内信号，不依赖实时行情）。
+> - `strategy_state` / `signal_snapshot` / `market_regime` 已改为 append-only：重算不再覆盖历史，可按 `computed_at` 追溯"当时系统说了什么"。
+
 ### 每日复盘命令（按执行顺序）
 
 ```bash
@@ -324,7 +330,7 @@ cargo run -p quant-desktop
 ### 每日收盘后
 
 1. `market-refresh` 拉取最新数据（成功后异步预生成当日博弈背景，ADR-113）
-2. `daily-analysis` 30 秒看 Integrity 状态、信号、组合姿态
+2. `daily-analysis` 30 秒看 Integrity 状态、信号、组合姿态；末尾自动附 **L4 情景包**（状态/约束/三档动作/主动基金提示）
 3. `research observe` 把今天放进历史语境（SRD 背离 / 拉伸 / 条件收益，归档 markdown）
 4. `strategy-perspectives` 浏览全标的四策略 × 四场景矩阵
 5. `llm-analyze --action portfolio_review --scope global` —— LLM 自动读 `config/portfolio.toml`（见 §8），输出"我的真实暴露 / 映射可信度 / 市场×持仓张力 / 未知项"四段解读；ADR-106 边界：只解释不决策
