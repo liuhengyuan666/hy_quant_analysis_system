@@ -176,9 +176,7 @@ pub fn focus_symbols(candidates: &mut Vec<FocusCandidate>, limit: usize) -> Vec<
             break;
         }
         // Stage 2 caps Buy+ at Top 3 unless the candidate is held or monitored.
-        if beat(&candidate.label) == 2
-            && out.iter().filter(|s| s.as_str() != candidate.symbol).count() >= 0
-        {
+        if beat(&candidate.label) == 2 {
             let buys = out
                 .iter()
                 .filter(|symbol| {
