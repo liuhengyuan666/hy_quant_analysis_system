@@ -44,7 +44,7 @@ fn http_client() -> &'static Session {
 
 fn fetch_text_via_curl(url: &str) -> Result<String> {
     let output = Command::new("curl.exe")
-        .args(["-L", "-s", "--noproxy", "*", url])
+        .args(["-L", "-s", "--max-time", "30", "--noproxy", "*", url])
         .output()?;
     if !output.status.success() {
         anyhow::bail!(
@@ -65,7 +65,7 @@ fn fetch_text_with_fallback(
     accept_header: Option<&str>,
     referer: Option<&str>,
 ) -> Result<(String, String)> {
-    let mut request = http_client().get(url);
+    let mut request = http_client().get(url).timeout(std::time::Duration::from_secs(30));
     if let Some(accept) = accept_header {
         request = request.header("Accept", accept);
     }
@@ -280,7 +280,7 @@ pub fn fetch_tencent_daily_bars(
             CANONICAL_DAILY_ADJUSTMENT.tencent_param()
         );
 
-        let response = http_client().get(url).send()?;
+        let response = http_client().get(url).timeout(std::time::Duration::from_secs(30)).send()?;
         if !response.is_success() {
             anyhow::bail!("Tencent fetch failed: {}", response.status());
         }

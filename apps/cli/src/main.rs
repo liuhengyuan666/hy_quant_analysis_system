@@ -182,6 +182,9 @@ enum Command {
     MarketRefresh {
         #[arg(long)]
         to: Option<NaiveDate>,
+        /// Bypass the 15:10 intraday guard (writes partial EOD data)
+        #[arg(long, default_value_t = false)]
+        force: bool,
         #[arg(long, value_enum, default_value_t = ReportScopeArg::Global)]
         scope: ReportScopeArg,
         #[arg(long, default_value_t = true)]
@@ -443,7 +446,18 @@ fn main() -> Result<()> {
         Command::SeedUniverse => commands::config::handle_seed_universe(&context)?,
 
         // Daily pipeline
-        Command::MarketRefresh { to, scope, run_backtests } => commands::pipeline::handle_refresh_all(&context, to, scope, run_backtests, cli.quiet)?,
+        Command::MarketRefresh { to, scope, run_backtests, force } => {
+            use chrono::{Datelike, Local, NaiveTime, Timelike};
+            let now = Local::now();
+            let weekday = now.weekday().num_days_from_monday() < 5;
+            let cutoff = NaiveTime::from_hms_opt(15, 10, 0).expect("valid cutoff");
+            if !force && weekday && now.time() < cutoff {
+                anyhow::bail!(
+                    "market-refresh 在交易日 15:10 前会写入残缺日线（实测 14:50 仅 3/31 标的）；确认要跑请加 --force"
+                );
+            }
+            commands::pipeline::handle_refresh_all(&context, to, scope, run_backtests, cli.quiet)?
+        }
         Command::DailyAnalysis { scope, markdown } => {
             commands::pipeline::handle_daily_analysis(&context, scope, cli.quiet)?;
             if markdown {
