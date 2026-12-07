@@ -154,6 +154,8 @@ cargo run -p quant-cli -- seed-universe
 > - 回测与每日建议统一走 `StatePolicy::default()`（T2 弱门）。看板基线：CN **8.88% / -27.51% / 0.592**（全历史），2020–2026 为 **10.64% / -24.47% / 0.696**；2022 单年 T2 -9.45%，无门 -19.07%。
 > - 腾讯快照不可用时，用 `focus-scenarios --scope cn` 降级获取同一页（只读库内信号，不依赖实时行情）。
 > - **时序**：`market-refresh` 只能在收盘后（建议 15:30 之后）跑，盘中日线不完整（实测 14:50 仅 3/31 标的），会被完整性门拦住；14:30 的正确用法是「T-1 完整 EOD 信号 + `analyze_preclose` 盘中快照」，不是当日 EOD 结论。
+> - **盘后刷新前先确认 VPN / 代理已关闭**：实测开 VPN 时 `ingest-daily` 会无限挂起（420s 无返回），关闭后 278s 正常完成。
+> - **`compute-signals` 耗时约 3–5 分钟**，进程被中断不等于数据未写入（append-only 分批提交），先用 `pipeline-dates` 核对再决定是否重跑。
 > - `strategy_state` / `signal_snapshot` / `market_regime` 已改为 append-only：重算不再覆盖历史，可按 `computed_at` 追溯"当时系统说了什么"。
 
 ### 每日复盘命令（按执行顺序）
