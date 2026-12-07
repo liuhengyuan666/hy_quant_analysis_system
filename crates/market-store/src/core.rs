@@ -168,9 +168,15 @@ pub fn ensure_credential_store_table(connection: &Connection) -> Result<()> {
 pub fn clickhouse_client() -> &'static Agent {
     static AGENT: OnceLock<Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
+        // L0.4: the agent is already a process-wide singleton, but an
+        // unbounded idle pool still leaks Windows ephemeral ports (WSAENOBUFS
+        // 10055 seen during a full refresh). Cap the pool so connections are
+        // reused instead of accumulated.
         ureq::AgentBuilder::new()
             .timeout_read(std::time::Duration::from_secs(30))
             .timeout_write(std::time::Duration::from_secs(30))
+            .max_idle_connections(8)
+            .max_idle_connections_per_host(8)
             .build()
     })
 }
