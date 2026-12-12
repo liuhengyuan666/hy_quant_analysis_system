@@ -158,10 +158,27 @@ Any scheduler calling a compiled artifact should record that artifact's build ti
 `config/calendars/cn_holidays.json` is what makes a non-trading day exit 4 instead of 2.
 
 ### Root Cause
-The file currently ends at 2026. From 2027 onwards every weekday looks like a session, so a holiday becomes "quote is stale" — exit 2, i.e. a false outage rather than a quiet skip. Not silent, but noisy enough to erode trust in the code.
+The file ended at 2026. From 2027 onwards every weekday looks like a session, so a holiday becomes "quote is stale" — exit 2, i.e. a false outage rather than a quiet skip. Not silent, but noisy enough to erode trust in the code.
 
 ### Solution
-The gate backs off to a live error rather than inventing a verdict, so the failure is visible; extend the JSON before the next calendar year.
+Extended to 2027-12-31 on 2026-12-12 from 国办发明电〔2026〕10号 (published 2026-11-05): 18 entries, weekdays only. `TradingCalendar::is_trading_day` already excludes Saturday and Sunday, so the JSON must **not** list weekend days even when they are part of the holiday — and must **not** re-add the 调休 workdays (2027-01-31, 02-14, 05-08, 09-26, 10-09), because the exchange does not open on a weekend no matter what the State Council calls it.
 
 ### Prevention
-Any "no session today" decision reads from a data file with a last date. Treat that last date as a scheduled maintenance item, not a detail.
+Two rules for the next year's update:
+
+1. The announcement lands in early November. Treat it as a scheduled item, not a detail — the gate backs off to a *visible* error (exit 2) rather than inventing a verdict, so a miss is noisy, not silent.
+2. Never copy the weekday labels out of the notice: for 2027-02-05 gov.cn's own copy says 周日 while the notice body and the actual calendar say 周五. Derive the weekday from the date and keep only Mon–Fri.
+
+## Trap: The Memory Runtime Restores memory/*.md From An Older Snapshot
+
+### Context
+ADR-118/119 and three trap entries were appended to `memory/decisions.md` / `memory/traps.md` and committed in `e294da7`. After the session was compacted and the runtime bootstrapped again (2026-12-12 14:40:56), both files were rewritten: `git diff` showed 38 and 42 lines of **pure deletion at end of file**, while the committed copies were untouched.
+
+### Root Cause
+The runtime regenerates these markdown files from its own index, and that index lags the files. Blocks appended after the last indexed state are truncated — at bootstrap, without a message, and in a form that looks exactly like "I never wrote that".
+
+### Solution
+`git checkout -- memory/decisions.md memory/traps.md`, then confirm with `grep -c ADR-118` and a `## Trap:` count. Because the ADRs had already been committed, nothing was actually lost — which is the whole point.
+
+### Prevention
+Commit ADRs and traps in the same session they are written; git is the authority and the markdown is a cache. Open any memory-touching session with `git status memory/` and read the diff before appending, instead of trusting the file's tail.

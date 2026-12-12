@@ -1100,3 +1100,32 @@ The program also writes its own artifact (`--log-dir`: `<date>.txt`, `latest.txt
 14:35 rather than 14:30: the round minute is the crowded one and the quote has only just ticked; 14:35 leaves 22 minutes before the 14:57 call auction — enough to act, enough to cool down.
 
 **Tags:** rv2, intraday, scheduling, boundary-split, no-silent-skip
+
+## ADR-120: The Phone Relay Forwards, It Does Not Interpret
+
+**Status:** Accepted
+
+### Context
+ADR-119 put the 14:35 verdict on the desktop. The remaining gap is attendance of a different kind: between 14:35 and the moment the user actually sits down there is nothing, and a phone message is the only thing that closes it. But a phone message is also the easiest place to re-introduce everything ADR-118 spent effort removing — a *summary* of a verdict that is already its own first line, or, worse, a confident sentence about yesterday's file.
+
+Two failure modes were explicit design targets:
+
+1. **Stale relay.** `latest.txt` means "last thing that ran", not "today". If the 14:35 task never fired (laptop asleep, task disabled, binary missing), it still holds *yesterday's* "no trigger, do nothing" — and a relay reading it reports calm on a day nothing was checked.
+2. **Helpful relay.** An agent asked to "forward this" will add a sentence of its own: an explanation, a recommendation, a cheerful summary. That sentence is not the gate's output and must never be mistaken for it.
+
+### Decision
+Split text from transport. `scripts/intraday-forward.ps1` decides *the text*; the 14:37 automation only carries it, with "paste the file verbatim" as its whole instruction (no analysis, no explanation, no advice, no timestamp, no emoji, no re-wrapping).
+
+The script reads `reports/intraday/<today>.txt` and never `latest.txt`, and validates the artifact's own header date **and** time: a 09:10 artifact is today's but not the 14:35 snapshot, so anything stamped before 14:20 counts as "not produced". Layered text by the CLI's exit code:
+
+- 0 → the verdict line alone (one line, nothing else);
+- 3 → verdict plus the hit list, because "有触发" without *which* position sends the user back to the desktop;
+- 2 → verdict plus the failure text;
+- 4 → one "休市" line, deliberately not silence: silence has to keep meaning "the task did not run";
+- missing/unparseable/mismatched-date artifact → "今日 14:35 未产出盘中检查结果（未校验）".
+
+The message is written to `reports/intraday/forward-<date>.txt` in UTF-8 while the console emits one ASCII status line — same reason as ADR-119: PS 5.1 decodes redirected stdout with OEM 936.
+
+14:37, not 14:36: two minutes absorbs a slow quote fetch, and it still leaves 20 minutes before the 14:57 call auction.
+
+**Tags:** rv2, intraday, relay, no-stale-artifact, no-model-interpretation, exit-code-contract
