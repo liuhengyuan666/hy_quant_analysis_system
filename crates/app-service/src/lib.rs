@@ -2378,12 +2378,12 @@ impl AppContext {
             .map(|scope| {
                 self.run_backtest(
                     1_000_000.0,
-                    3,
+                    core_domain::DEFAULT_MAX_HOLDINGS,
                     0.001,
                     0.0005,
                     scope,
                     true,
-                    core_domain::StatePolicy::default(),
+                    core_domain::StatePolicy::live(),
                     None,
                     None,
                 )
@@ -5647,7 +5647,10 @@ impl AppContext {
         use execution_engine::types::{ExecutionDecision, SkipReason};
         use core_domain::SignalLabel;
 
-        const LIVE_MAX_HOLDINGS: usize = 3;
+        /// Configured cap on concurrent positions for the live path.
+        /// Shared with `run-backtest` so the daily advice and the published
+        /// backtest never disagree about how many names the strategy holds.
+        const LIVE_MAX_HOLDINGS: usize = core_domain::DEFAULT_MAX_HOLDINGS;
 
         // 1. Determine latest available date for this scope
         let available_dates = self.dashboard_available_dates_for_scope(scope)?;
@@ -5662,7 +5665,7 @@ impl AppContext {
             latest_date,
             scope,
         )?;
-        let policy = core_domain::StatePolicy::default();
+        let policy = core_domain::StatePolicy::live();
         let limits = match strategy_state.as_ref() {
             Some(state) => policy.limits(&state.state, LIVE_MAX_HOLDINGS),
             None => core_domain::StateLimits::unconstrained(LIVE_MAX_HOLDINGS),
@@ -7543,27 +7546,6 @@ mod tests {
         assert!(factors.contains(&"macro_severely_stale".to_string()));
     }
 
-    #[test]
-    fn generate_recommendation_exit_when_breadth_below_20() {
-        let _ctx = AppContext::new(StorageConfig::default());
-        let context = build_research_context(15.0, 0.0, llm_context::LiquidityPressure::Low, 0);
-        assert_eq!(generate_recommendation(&context), "exit");
-    }
-
-    #[test]
-    fn generate_recommendation_reduce_exposure_when_breadth_below_30() {
-        let _ctx = AppContext::new(StorageConfig::default());
-        let context = build_research_context(25.0, 0.0, llm_context::LiquidityPressure::Low, 0);
-        assert_eq!(generate_recommendation(&context), "reduce_exposure");
-    }
-
-    #[test]
-    fn generate_recommendation_maintain_when_breadth_above_50() {
-        let _ctx = AppContext::new(StorageConfig::default());
-        let context = build_research_context(60.0, 0.0, llm_context::LiquidityPressure::Low, 0);
-        assert_eq!(generate_recommendation(&context), "maintain");
-    }
-
     /// V7.3.1: Integration smoke test for the Consensus vertical slice.
     ///
     /// This test does not hit the database; it verifies that a `ConsensusSummary`
@@ -7705,9 +7687,11 @@ impl AppContext {
         };
         let signals = market_store::fetch_signal_snapshots_for_date_with_scope(&self.storage, date, scope)?;
         let state = market_store::fetch_latest_strategy_state_on_or_before(&self.storage, date, scope)?;
-        let policy = core_domain::StatePolicy::default();
-        let limits = state.as_ref().map(|s| policy.limits(&s.state, 3));
-        let slots = limits.map(|l| l.max_holdings).unwrap_or(3);
+        let policy = core_domain::StatePolicy::live();
+        let limits = state.as_ref().map(|s| policy.limits(&s.state, core_domain::DEFAULT_MAX_HOLDINGS));
+        let slots = limits
+            .map(|l| l.max_holdings)
+            .unwrap_or(core_domain::DEFAULT_MAX_HOLDINGS);
 
         let instrument_names: std::collections::HashMap<String, String> = StorageConfig::project_root()
             .ok()

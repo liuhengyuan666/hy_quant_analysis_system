@@ -810,7 +810,7 @@ mod tests {
         assert!((snapshot.recommended_position_pct - 55.0).abs() < 1e-9);
         assert!(
             (snapshot.recommended_position_pct
-                - core_domain::StatePolicy::default().exposure_pct(&snapshot.state))
+                - core_domain::StatePolicy::live().exposure_pct(&snapshot.state))
             .abs()
                 < 1e-9,
             "persisted exposure must equal the policy value"

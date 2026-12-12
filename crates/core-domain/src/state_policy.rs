@@ -20,6 +20,22 @@
 use crate::StrategyState;
 use serde::{Deserialize, Serialize};
 
+/// Default cap on concurrent positions ("configured max" in [`StatePolicy::limits`]).
+///
+/// Single source for every caller that used to hardcode 3: the CLI
+/// `run-backtest` default, `BacktestConfig::default()`, the dashboard backtest
+/// refresh, and the live preclose / focus-scenario paths.
+///
+/// Calibrated 2026-12-12 from the K grid (CN/HK/GLOBAL × full history + 2020
+/// clean window, T2 weak gate). See `docs/bgcm-integration-plan.md` §2.6 and
+/// §7. Robust findings, not the point estimate:
+///   - drawdown improved in **all four** windows (CN -5.42pp, CN-2020 -2.47pp,
+///     CN-2023+ -0.97pp, GLOBAL -2.36pp);
+///   - `K <= 2` is clearly harmful (Sharpe 0.302 / 0.455 vs 0.615);
+///   - the K=4 *peak* in Sharpe is likely noise (max of 8 trials), so this
+///     constant is defended by drawdown, not by the Sharpe peak.
+pub const DEFAULT_MAX_HOLDINGS: usize = 4;
+
 /// State → execution limits.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct StateLimits {
@@ -136,6 +152,31 @@ impl Default for StatePolicy {
     }
 }
 
+/// Environment variable that overrides the policy used by the **live** paths
+/// (`analyze_preclose`, `focus_scenarios`, the dashboard backtest refresh).
+pub const LIVE_POLICY_ENV: &str = "QUANT_STATE_POLICY";
+
+impl StatePolicy {
+    /// Policy for the live operator paths.
+    ///
+    /// Every live path used to hardcode `StatePolicy::default()`, while the CLI
+    /// exposed `run-backtest --state-policy t1|t2|t3`. That is how a backtest
+    /// on `t1` and a daily recommendation on `t2` could coexist (G3 residual
+    /// drift). All live callers now resolve through this single function, so
+    /// overriding `QUANT_STATE_POLICY` moves the backtest replay and the live
+    /// advice together — or not at all.
+    ///
+    /// Unknown values fall back to [`StatePolicy::default`] rather than
+    /// erroring: a typo must not take down the preclose path.
+    pub fn live() -> Self {
+        std::env::var(LIVE_POLICY_ENV)
+            .ok()
+            .and_then(|raw| GateProfile::from_name(&raw))
+            .map(Self::new)
+            .unwrap_or_default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,5 +263,25 @@ mod tests {
         let policy = StatePolicy::default();
         assert!((policy.exposure_pct(&StrategyState::NoTrade) - 25.0).abs() < 1e-9);
         assert!((policy.exposure_pct(&StrategyState::FullTrend) - 100.0).abs() < 1e-9);
+    }
+
+    /// Pins the K=4 calibration point so a future edit has to be deliberate.
+    /// Rationale and the four-window evidence live on `DEFAULT_MAX_HOLDINGS`.
+    #[test]
+    fn default_max_holdings_is_the_calibrated_four() {
+        assert_eq!(DEFAULT_MAX_HOLDINGS, 4);
+        let limits =
+            StatePolicy::default().limits(&StrategyState::FullTrend, DEFAULT_MAX_HOLDINGS);
+        assert_eq!(limits.max_holdings, DEFAULT_MAX_HOLDINGS);
+    }
+
+    /// The live paths must not diverge from `Default` unless the operator
+    /// explicitly overrides the env var. `cargo test` runs without it set.
+    #[test]
+    fn live_policy_falls_back_to_default() {
+        if std::env::var(LIVE_POLICY_ENV).is_ok() {
+            return; // operator override present; not this test's case
+        }
+        assert_eq!(StatePolicy::live(), StatePolicy::default());
     }
 }

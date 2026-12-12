@@ -5,7 +5,7 @@ pub mod research;
 pub mod state_policy;
 
 pub use portfolio::{AssetType, MappingQuality, PortfolioConfig, Position, PositionRole};
-pub use state_policy::{GateProfile, StateLimits, StatePolicy};
+pub use state_policy::{GateProfile, StateLimits, StatePolicy, DEFAULT_MAX_HOLDINGS, LIVE_POLICY_ENV};
 
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
@@ -372,10 +372,11 @@ impl StrategyState {
     ///
     /// This used to hardcode 0/20/60/100/30, duplicating
     /// `backtest_engine::state_limits`. It now delegates to
-    /// [`StatePolicy::default`] so reports, the backtest and the live preclose
-    /// layer cannot drift apart again (G3).
+    /// [`StatePolicy::live`] so reports, the backtest and the live preclose
+    /// layer cannot drift apart again (G3). `live()` is identical to
+    /// [`StatePolicy::default`] unless `QUANT_STATE_POLICY` overrides it.
     pub fn recommended_position_pct(&self) -> f64 {
-        StatePolicy::default().exposure_pct(self)
+        StatePolicy::live().exposure_pct(self)
     }
 }
 

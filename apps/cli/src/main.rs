@@ -367,7 +367,7 @@ enum Command {
     RunBacktest {
         #[arg(long, default_value_t = 1000000.0)]
         initial_capital: f64,
-        #[arg(long, default_value_t = 3)]
+        #[arg(long, default_value_t = core_domain::DEFAULT_MAX_HOLDINGS)]
         max_holdings: usize,
         #[arg(long, default_value_t = 0.001)]
         fee_rate: f64,

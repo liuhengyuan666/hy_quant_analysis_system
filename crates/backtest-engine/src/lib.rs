@@ -38,7 +38,7 @@ impl Default for BacktestConfig {
         Self {
             strategy_name: "SIGNAL_PORTFOLIO_V1".to_string(),
             initial_capital: 1_000_000.0,
-            max_holdings: 3,
+            max_holdings: core_domain::DEFAULT_MAX_HOLDINGS,
             fee_rate: 0.001,
             slippage_rate: 0.0005,
             analysis_scope: "GLOBAL".to_string(),
@@ -624,7 +624,7 @@ mod g3_policy_tests {
         let summary = format_config_summary(&config);
         assert_eq!(
             summary,
-            "initial_capital=1000000, max_holdings=3, fee_rate=0.0010, slippage_rate=0.0005"
+            "initial_capital=1000000, max_holdings=4, fee_rate=0.0010, slippage_rate=0.0005"
         );
     }
 

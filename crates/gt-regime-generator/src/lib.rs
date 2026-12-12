@@ -537,7 +537,6 @@ mod tests {
                 volatility_regime: vol_regime,
                 realized_vol: 0.15,
             },
-            breadth: None,
             drawdown_pct,
         }
     }
