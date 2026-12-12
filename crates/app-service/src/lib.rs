@@ -23,7 +23,7 @@ use report_engine::{
 use report_renderer::DashboardInsightComposer;
 use serde::Serialize;
 use signal_engine::build_signal_snapshots;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -228,8 +228,28 @@ pub struct MacroSummary {
     pub regime_rows: usize,
     pub environment_rows: usize,
     pub strategy_state_rows: usize,
+    /// Regime rows left untouched because a verdict for that `(market, date)`
+    /// was already persisted. A routine refresh freezes published history.
+    #[serde(default)]
+    pub frozen_regime_rows: usize,
+    /// Verdicts that actually changed during an explicit `--recompute-history`.
+    /// Empty on a normal run.
+    #[serde(default)]
+    pub revisions: Vec<StrategyRevision>,
+    /// Dates withheld because the `daily_bar` panel was short. Nothing is
+    /// written for these dates: a frozen verdict from a partial panel would
+    /// never be repaired, since writes are append-only.
+    #[serde(default)]
+    pub skipped_incomplete_dates: Vec<String>,
     pub failed_items: Vec<String>,
 }
+
+/// A published verdict that an explicit history recompute has overwritten.
+///
+/// Defined in `core-domain` because the report layer must render it too: the
+/// CLI showing a revision is not enough if the file the user actually reads
+/// stays silent.
+pub use core_domain::StrategyRevision;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RotationSummary {
@@ -391,6 +411,22 @@ pub struct RefreshPipelineSummary {
     pub stages: Vec<RefreshStageExecution>,
     pub pipeline_diagnostics_by_scope: Vec<ScopedPipelineDiagnostics>,
     pub alerts: RefreshPipelineAlerts,
+}
+
+impl RefreshPipelineSummary {
+    /// Verdicts that a `--recompute-history` run overwrote, if any.
+    ///
+    /// Surfaced separately from `alerts` because this is not a data-quality
+    /// problem: it is an authorised rewrite of a published conclusion, and the
+    /// operator has to see it to keep their own decision log honest.
+    pub fn macro_revisions(&self) -> Option<&[StrategyRevision]> {
+        self.stages.iter().find_map(|stage| match stage.summary.as_ref() {
+            Some(RefreshStageSummary::Macro(macro_summary)) if !macro_summary.revisions.is_empty() => {
+                Some(macro_summary.revisions.as_slice())
+            }
+            _ => None,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1133,6 +1169,30 @@ impl AppContext {
         start_stage: Option<&str>,
         progress_callback: Option<Box<dyn Fn(&str) + Send>>,
     ) -> Result<RefreshPipelineSummary> {
+        self.refresh_pipeline_with_options(
+            to,
+            diagnostics_scope,
+            run_backtests,
+            false,
+            cancel_flag,
+            start_stage,
+            progress_callback,
+        )
+    }
+
+    /// `recompute_history` is the only path allowed to replace an already
+    /// published regime / environment / strategy verdict. Routine refreshes pass
+    /// `false` so yesterday's conclusion cannot change under the user's feet.
+    pub fn refresh_pipeline_with_options(
+        &self,
+        to: NaiveDate,
+        diagnostics_scope: ReportScope,
+        run_backtests: bool,
+        recompute_history: bool,
+        cancel_flag: Option<&AtomicBool>,
+        start_stage: Option<&str>,
+        progress_callback: Option<Box<dyn Fn(&str) + Send>>,
+    ) -> Result<RefreshPipelineSummary> {
         let notify = |msg: &str| {
             if let Some(ref cb) = progress_callback {
                 cb(msg);
@@ -1294,7 +1354,7 @@ impl AppContext {
         run_refresh_stage!(
             "macro",
             RefreshStageSummary::Macro,
-            self.compute_macro_regime(macro_from, macro_to, cb)
+            self.compute_macro_regime(macro_from, macro_to, recompute_history, cb)
         );
         notify("[4/7] Starting rotation...");
         run_refresh_stage!(
@@ -1705,6 +1765,7 @@ impl AppContext {
         &self,
         from: NaiveDate,
         to: NaiveDate,
+        recompute_history: bool,
         progress_callback: Option<&dyn Fn(&str)>,
     ) -> Result<MacroSummary> {
         let notify = |msg: &str| {
@@ -1797,13 +1858,57 @@ impl AppContext {
             .into_iter()
             .filter(|row| row.date >= from && row.date <= to)
             .collect::<Vec<_>>();
+        // Freeze published history. `from` reaches back REFRESH_MACRO_LOOKBACK_DAYS
+        // (550), so an unconditional rewrite silently re-decides ~1.5 years of
+        // verdicts on every refresh; on 2026-12-11 that is exactly how 12-10 CN
+        // went from NO_TRADE 25% to CONFIRM_ADD 85%. Only an explicit
+        // `--recompute-history` may replace a persisted day.
+        let existing_states = if recompute_history {
+            market_store::fetch_latest_strategy_state_map(&self.storage, from, to)
+                .unwrap_or_default()
+        } else {
+            Default::default()
+        };
+        let (regime_rows, frozen_regime_rows) = if recompute_history {
+            (regime_rows, 0usize)
+        } else {
+            let existing = market_store::fetch_persisted_regime_keys(&self.storage, from, to)?;
+            let total = regime_rows.len();
+            let kept = regime_rows
+                .into_iter()
+                .filter(|row| !existing.contains(&(row.market.clone(), row.date)))
+                .collect::<Vec<_>>();
+            let frozen = total - kept.len();
+            (kept, frozen)
+        };
+        // A persisted day is never rewritten (append-only), so a day computed
+        // from a partial bar panel becomes a permanent wrong verdict — exactly
+        // what happened to 12-10 (breadth panel short, NO_TRADE 25%). Gate the
+        // write on panel completeness instead of trying to repair it later.
+        let cn_anchor_dates = cn_anchor.iter().map(|bar| bar.date).collect::<BTreeSet<_>>();
+        let hk_anchor_dates = hk_anchor.iter().map(|bar| bar.date).collect::<BTreeSet<_>>();
+        let (regime_rows, skipped_incomplete_dates, panel_warnings) = self
+            .drop_rows_with_incomplete_bar_panel(
+                regime_rows,
+                from,
+                to,
+                &cn_anchor_dates,
+                &hk_anchor_dates,
+            )?;
+        for warning in &panel_warnings {
+            failed_items.push(format!(
+                "daily_bar panel short (written anyway): {warning}"
+            ));
+        }
         if let Err(error) = market_store::insert_market_regimes(&self.storage, &regime_rows) {
             failed_items.push(format!("market_regime: {}", format_error_chain(&error)));
         }
         let environment_rows = self.build_environment_snapshots(from, to, &regime_rows)?;
-        if let Err(error) =
-            market_store::insert_environment_snapshots(&self.storage, &environment_rows)
-        {
+        if let Err(error) = market_store::insert_environment_snapshots(
+            &self.storage,
+            &environment_rows,
+            recompute_history,
+        ) {
             failed_items.push(format!(
                 "environment_snapshot: {}",
                 format_error_chain(&error)
@@ -1821,6 +1926,7 @@ impl AppContext {
                     .map(|environment| build_strategy_state(regime, environment))
             })
             .collect::<Vec<_>>();
+        let revisions = detect_strategy_revisions(&existing_states, &strategy_state_rows);
         if let Err(error) =
             market_store::insert_strategy_states(&self.storage, &strategy_state_rows)
         {
@@ -1834,8 +1940,157 @@ impl AppContext {
             regime_rows: regime_rows.len(),
             environment_rows: environment_rows.len(),
             strategy_state_rows: strategy_state_rows.len(),
+            frozen_regime_rows,
+            revisions,
+            skipped_incomplete_dates,
             failed_items,
         })
+    }
+
+    /// Revisions that touch the reporting window (60 days back from the report).
+    ///
+    /// A scoped report only carries its own scope's revisions; a `Global` report
+    /// carries all of them. The notice is meant to be actionable, not a changelog.
+    fn strategy_revisions_on_or_before(
+        &self,
+        scope: ReportScope,
+        report_date: &str,
+    ) -> Vec<StrategyRevision> {
+        let Ok(date) = NaiveDate::parse_from_str(report_date, "%Y-%m-%d") else {
+            return Vec::new();
+        };
+        let from = date - Duration::days(60);
+        let scope_name = scope_label(scope);
+        // Never swallow this: a silently empty list would render a report that
+        // looks clean while a published verdict had in fact been rewritten.
+        let revisions = match market_store::fetch_revised_strategy_days(&self.storage, from, date) {
+            Ok(revisions) => revisions,
+            Err(error) => {
+                eprintln!(
+                    "[warn] strategy revision lookup failed; report will omit the revision notice: {}",
+                    format_error_chain(&error)
+                );
+                return Vec::new();
+            }
+        };
+        revisions
+            .into_iter()
+            .filter(|revision| revision.date <= date)
+            .filter(|revision| {
+                matches!(scope, ReportScope::Global) || revision.scope == scope_name
+            })
+            .collect()
+    }
+
+    /// Withhold verdicts whose date has a catastrophically short bar panel.
+    ///
+    /// Panels are counted **per market**. A whole-universe count collapses to a
+    /// single symbol on Hong Kong-only sessions (A-share holiday), which looks
+    /// exactly like a mid-session capture; counting per market removes that
+    /// false positive while still catching the real failure (12-10: 3 of 31).
+    ///
+    /// Returns the surviving rows, a block report (`market date (actual/ref)`)
+    /// and a warn report for the ambiguous band.
+    fn drop_rows_with_incomplete_bar_panel(
+        &self,
+        rows: Vec<core_domain::MarketRegimeSnapshot>,
+        from: NaiveDate,
+        to: NaiveDate,
+        cn_anchor_dates: &BTreeSet<NaiveDate>,
+        hk_anchor_dates: &BTreeSet<NaiveDate>,
+    ) -> Result<(
+        Vec<core_domain::MarketRegimeSnapshot>,
+        Vec<String>,
+        Vec<String>,
+    )> {
+        if rows.is_empty() {
+            return Ok((rows, Vec::new(), Vec::new()));
+        }
+        let instruments = load_universe(&self.storage.universe_abspath()?)?;
+        let tracked = |market: core_domain::Market| {
+            instruments
+                .iter()
+                .filter(|instrument| {
+                    instrument.enabled
+                        && matches!(
+                            instrument.instrument_type,
+                            core_domain::InstrumentType::Index | core_domain::InstrumentType::Etf
+                        )
+                        && instrument.market == market
+                })
+                .map(|instrument| instrument.symbol.clone())
+                .collect::<Vec<_>>()
+        };
+        let cn_symbols = tracked(core_domain::Market::Cn);
+        let hk_symbols = tracked(core_domain::Market::Hk);
+        // A failed count query must abort the gate, not silently disable it:
+        // proceeding with empty maps would write every date ungated, which is
+        // exactly the failure this gate exists to prevent.
+        let lookback_from = from - Duration::days(90);
+        let cn_counts = market_store::fetch_distinct_symbol_counts_for_symbols_in_range(
+            &self.storage,
+            "daily_bar",
+            "symbol",
+            &cn_symbols,
+            lookback_from,
+            to,
+        )
+        .context("failed to read CN daily_bar panel sizes for the macro write gate")?;
+        let hk_counts = market_store::fetch_distinct_symbol_counts_for_symbols_in_range(
+            &self.storage,
+            "daily_bar",
+            "symbol",
+            &hk_symbols,
+            lookback_from,
+            to,
+        )
+        .context("failed to read HK daily_bar panel sizes for the macro write gate")?;
+
+        let rows_for = |market: &str| -> BTreeSet<NaiveDate> {
+            rows.iter()
+                .filter(|row| row.market == market)
+                .map(|row| row.date)
+                .collect()
+        };
+        // A GLOBAL row averages whichever anchors traded that day, so it is only
+        // as trustworthy as those anchors' panels.
+        let global_rows = rows_for("GLOBAL");
+        let global_cn_dates = global_rows
+            .intersection(cn_anchor_dates)
+            .copied()
+            .collect::<BTreeSet<_>>();
+        let global_hk_dates = global_rows
+            .intersection(hk_anchor_dates)
+            .copied()
+            .collect::<BTreeSet<_>>();
+
+        let mut blocked = BTreeSet::new();
+        let mut block_report = Vec::new();
+        let mut warn_report = Vec::new();
+        for (label, dates, counts) in [
+            ("CN", rows_for("CN"), &cn_counts),
+            ("GLOBAL", global_cn_dates, &cn_counts),
+            ("HK", rows_for("HK"), &hk_counts),
+            ("GLOBAL", global_hk_dates, &hk_counts),
+        ] {
+            for (date, verdict) in classify_bar_panel(counts, &dates) {
+                match verdict {
+                    PanelVerdict::Block { actual, reference } => {
+                        blocked.insert(date);
+                        block_report.push(format!("{label} {date} ({actual}/{reference} 行)"));
+                    }
+                    PanelVerdict::Warn { actual, reference } => {
+                        warn_report.push(format!("{label} {date} ({actual}/{reference} 行)"));
+                    }
+                    PanelVerdict::Ok => {}
+                }
+            }
+        }
+        let kept = rows
+            .into_iter()
+            .filter(|row| !blocked.contains(&row.date))
+            .collect::<Vec<_>>();
+        Ok((kept, block_report, warn_report))
     }
 
     pub fn compute_rotation(
@@ -2162,6 +2417,10 @@ impl AppContext {
                 &self.calendar,
                 &self.storage,
             ));
+            snapshot.strategy_revisions = self.strategy_revisions_on_or_before(
+                scope,
+                &snapshot.report_date,
+            );
             snapshot
         }))
     }
@@ -2210,6 +2469,10 @@ impl AppContext {
                 &self.calendar,
                 &self.storage,
             ));
+            snapshot.strategy_revisions = self.strategy_revisions_on_or_before(
+                scope,
+                &snapshot.report_date,
+            );
             snapshot
         });
 
@@ -6164,9 +6427,258 @@ fn parse_trust_level(level: &str) -> research_context::TrustLevel {
     }
 }
 
+/// Compare freshly computed verdicts against the ones already published.
+///
+/// A recommendation changing on a date the user has already acted on is a
+/// material event, not a bookkeeping detail: it belongs in the command output so
+/// the revision is attributable. Only called on an explicit history recompute.
+fn detect_strategy_revisions(
+    previous: &BTreeMap<(String, NaiveDate), core_domain::StrategyStateSnapshot>,
+    current: &[core_domain::StrategyStateSnapshot],
+) -> Vec<StrategyRevision> {
+    let mut revisions = Vec::new();
+    for row in current {
+        let Some(before) = previous.get(&(row.scope.clone(), row.date)) else {
+            continue;
+        };
+        if before.state == row.state {
+            continue;
+        }
+        revisions.push(StrategyRevision {
+            date: row.date,
+            scope: row.scope.clone(),
+            from_state: before.state.as_str().to_string(),
+            to_state: row.state.as_str().to_string(),
+            from_exposure_pct: before.recommended_position_pct,
+            to_exposure_pct: row.recommended_position_pct,
+        });
+    }
+    revisions.sort_by(|a, b| a.date.cmp(&b.date).then(a.scope.cmp(&b.scope)));
+    revisions
+}
+
+/// A panel below this share of the trailing norm is treated as mid-session data
+/// and the verdict is withheld.
+///
+/// 0.50 is chosen to be robust in **both** directions. A partial intraday write
+/// is catastrophic, not marginal (12-10 was 3/31 = 0.10 at 14:50), while a
+/// legitimate universe change is a one- or two-symbol step (31 -> 29 = 0.94).
+/// A single 0.95 threshold would catch slightly more bad days but would freeze
+/// the state machine forever the day two symbols are delisted — a stall is
+/// worse than a slightly stale breadth reading.
+const BLOCK_BAR_PANEL_RATIO: f64 = 0.50;
+/// Between `BLOCK` and this ratio the date is still written, but flagged: it is
+/// plausible either as a real suspension or as a late feed.
+const WARN_BAR_PANEL_RATIO: f64 = 0.95;
+/// How many preceding bar dates define the "normal" panel size.
+const BAR_PANEL_REFERENCE_DATES: usize = 20;
+
+/// Outcome of the bar-panel completeness check for one date.
+#[derive(Debug, Clone, PartialEq)]
+enum PanelVerdict {
+    Ok,
+    Warn { actual: usize, reference: usize },
+    Block { actual: usize, reference: usize },
+}
+
+/// Decide whether a date's bar panel is complete enough to justify a frozen verdict.
+///
+/// Pure function so the rule is testable without ClickHouse: `counts` is
+/// distinct-symbol count per date, `candidate_dates` are the dates we are about
+/// to persist.
+///
+/// The reference is the **trailing maximum**, deliberately not the current
+/// universe size. Six industry/theme ETFs only carry bars from 2024, so an
+/// expectation of "31 symbols" would mark every 2020–2023 date as incomplete
+/// and permanently freeze the state machine at 2024. A trailing-only window
+/// also keeps the check point-in-time: it never inspects a future bar.
+fn classify_bar_panel(
+    counts: &HashMap<NaiveDate, usize>,
+    candidate_dates: &BTreeSet<NaiveDate>,
+) -> Vec<(NaiveDate, PanelVerdict)> {
+    let mut history = counts.keys().copied().collect::<Vec<_>>();
+    history.sort();
+    let mut verdicts = Vec::new();
+    for date in candidate_dates {
+        let previous = history
+            .iter()
+            .filter(|history_date| *history_date < date)
+            .rev()
+            .take(BAR_PANEL_REFERENCE_DATES)
+            .filter_map(|history_date| counts.get(history_date).copied())
+            .max()
+            .unwrap_or(0);
+        if previous == 0 {
+            // No reference yet (first day of a fresh database): nothing to
+            // compare against, so do not invent a verdict either way.
+            continue;
+        }
+        let actual = counts.get(date).copied().unwrap_or(0);
+        let ratio = actual as f64 / previous as f64;
+        let verdict = if ratio < BLOCK_BAR_PANEL_RATIO {
+            PanelVerdict::Block { actual, reference: previous }
+        } else if ratio < WARN_BAR_PANEL_RATIO {
+            PanelVerdict::Warn { actual, reference: previous }
+        } else {
+            PanelVerdict::Ok
+        };
+        if verdict != PanelVerdict::Ok {
+            verdicts.push((*date, verdict));
+        }
+    }
+    verdicts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn counts(pairs: &[(&str, usize)]) -> HashMap<NaiveDate, usize> {
+        pairs
+            .iter()
+            .map(|(date, count)| {
+                (
+                    NaiveDate::parse_from_str(date, "%Y-%m-%d").expect("valid date"),
+                    *count,
+                )
+            })
+            .collect()
+    }
+
+    fn dates(list: &[&str]) -> BTreeSet<NaiveDate> {
+        list.iter()
+            .map(|date| NaiveDate::parse_from_str(date, "%Y-%m-%d").expect("valid date"))
+            .collect()
+    }
+
+    #[test]
+    fn partial_bar_panel_blocks_the_verdict() {
+        // 14:50 write on 12-10: three symbols priced against a 31-symbol norm.
+        let map = counts(&[
+            ("2026-12-08", 31),
+            ("2026-12-09", 31),
+            ("2026-12-10", 3),
+        ]);
+        let verdicts = classify_bar_panel(&map, &dates(&["2026-12-10"]));
+        assert_eq!(verdicts.len(), 1);
+        assert_eq!(
+            verdicts[0].1,
+            PanelVerdict::Block { actual: 3, reference: 31 }
+        );
+    }
+
+    #[test]
+    fn full_bar_panel_passes() {
+        let map = counts(&[
+            ("2026-12-09", 31),
+            ("2026-12-10", 31),
+            ("2026-12-11", 31),
+        ]);
+        assert!(classify_bar_panel(&map, &dates(&["2026-12-11"])).is_empty());
+    }
+
+    #[test]
+    fn a_single_suspended_symbol_is_tolerated_silently() {
+        // 30/31 = 0.968: losing one ETF must not even raise a warning.
+        let map = counts(&[("2026-12-09", 31), ("2026-12-10", 30)]);
+        assert!(classify_bar_panel(&map, &dates(&["2026-12-10"])).is_empty());
+    }
+
+    #[test]
+    fn a_permanent_two_symbol_shrink_must_not_stall_the_machine() {
+        // 29/31 = 0.935 < 0.95 but > 0.50: two delisted ETFs must degrade to a
+        // warning. Blocking here would freeze every future date forever, and a
+        // stall is worse than a breadth reading that is slightly optimistic.
+        let map = counts(&[("2026-12-09", 31), ("2026-12-10", 29)]);
+        let verdicts = classify_bar_panel(&map, &dates(&["2026-12-10"]));
+        assert_eq!(
+            verdicts[0].1,
+            PanelVerdict::Warn { actual: 29, reference: 31 }
+        );
+    }
+
+    #[test]
+    fn a_half_empty_panel_blocks() {
+        // 15/31 = 0.48: a late feed, not a universe change.
+        let map = counts(&[("2026-12-09", 31), ("2026-12-10", 15)]);
+        assert_eq!(
+            classify_bar_panel(&map, &dates(&["2026-12-10"]))[0].1,
+            PanelVerdict::Block { actual: 15, reference: 31 }
+        );
+    }
+
+    #[test]
+    fn the_reference_is_trailing_not_the_current_universe() {
+        // 2020: only 25 symbols existed. A universe-based expectation of 31
+        // would reject every pre-2024 date and freeze the state machine there.
+        let map = counts(&[
+            ("2020-01-02", 25),
+            ("2020-01-03", 25),
+            ("2024-01-02", 31),
+        ]);
+        assert!(classify_bar_panel(&map, &dates(&["2020-01-03"])).is_empty());
+    }
+
+    #[test]
+    fn a_date_without_any_prior_history_is_not_judged() {
+        let map = counts(&[("2020-01-02", 12)]);
+        assert!(classify_bar_panel(&map, &dates(&["2020-01-02"])).is_empty());
+    }
+
+    fn state_row(
+        scope: &str,
+        date: NaiveDate,
+        state: core_domain::StrategyState,
+    ) -> core_domain::StrategyStateSnapshot {
+        let position_pct = state.recommended_position_pct();
+        core_domain::StrategyStateSnapshot {
+            date,
+            scope: scope.to_string(),
+            state,
+            state_score: 50.0,
+            transition_reason: "test".to_string(),
+            recommended_position_pct: position_pct,
+        }
+    }
+
+    /// The 2026-12-10 incident: a recompute silently turned CN NO_TRADE 25% into
+    /// CONFIRM_ADD 85% and `LIMIT 1 BY` served the new answer for a day that had
+    /// already been reported. A recompute must now name what it changed.
+    #[test]
+    fn a_flipped_verdict_is_reported_as_a_revision() {
+        let date = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        let mut previous = BTreeMap::new();
+        previous.insert(
+            ("CN".to_string(), date),
+            state_row("CN", date, core_domain::StrategyState::NoTrade),
+        );
+        previous.insert(
+            ("GLOBAL".to_string(), date),
+            state_row("GLOBAL", date, core_domain::StrategyState::DeRisk),
+        );
+        let current = vec![
+            state_row("CN", date, core_domain::StrategyState::ConfirmAdd),
+            // Same verdict: recomputation is idempotent here and must stay quiet.
+            state_row("GLOBAL", date, core_domain::StrategyState::DeRisk),
+        ];
+
+        let revisions = detect_strategy_revisions(&previous, &current);
+
+        assert_eq!(revisions.len(), 1, "only the flipped scope is a revision");
+        assert_eq!(revisions[0].scope, "CN");
+        assert_eq!(revisions[0].from_state, "NO_TRADE");
+        assert_eq!(revisions[0].to_state, "CONFIRM_ADD");
+        assert_eq!(revisions[0].from_exposure_pct, 25.0);
+        assert_eq!(revisions[0].to_exposure_pct, 85.0);
+    }
+
+    #[test]
+    fn an_unpublished_date_is_not_a_revision() {
+        let date = NaiveDate::from_ymd_opt(2026, 12, 11).unwrap();
+        let previous = BTreeMap::new();
+        let current = vec![state_row("CN", date, core_domain::StrategyState::DeRisk)];
+        assert!(detect_strategy_revisions(&previous, &current).is_empty());
+    }
 
     #[test]
     fn portfolio_context_missing_file_returns_empty() {

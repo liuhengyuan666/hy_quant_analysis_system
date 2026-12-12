@@ -47,6 +47,11 @@ pub struct DashboardSnapshot {
     pub symbol_names: HashMap<String, String>,
     pub latest_backtest: Option<BacktestSummary>,
     pub load_metrics: Option<DashboardLoadMetrics>,
+    /// Days inside the reporting window whose published verdict was later
+    /// overwritten by a history recompute. Rendered in the header so the file
+    /// the user reads carries the same warning the CLI prints.
+    #[serde(default)]
+    pub strategy_revisions: Vec<core_domain::StrategyRevision>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -293,6 +298,7 @@ pub fn build_dashboard_snapshot(
         latest_backtest,
         load_metrics: None,
         symbol_names: HashMap::new(),
+        strategy_revisions: Vec::new(),
     })
 }
 
@@ -375,6 +381,98 @@ pub fn build_dashboard_snapshot_for_date(
         latest_backtest,
         load_metrics: None,
         symbol_names: HashMap::new(),
+        strategy_revisions: Vec::new(),
+    }
+}
+
+/// Render the backtest state trajectory without dumping the whole run.
+///
+/// A 2017–2026 run carries ~1,700 decision days. Printing one line each made the
+/// daily report 1,893 lines, 93% of it a raw series nobody reads in a daily
+/// context. Short runs stay verbatim; long runs collapse to a distribution, the
+/// recent switch log and the recent window. The full series is still persisted
+/// in `backtest_run.state_trajectory_json` for anyone who needs it.
+fn render_state_trajectory(trajectory: &[(NaiveDate, String)]) -> String {
+    const RECENT_DAYS: usize = 30;
+    const RECENT_SWITCHES: usize = 10;
+
+    let mut output = String::from("\n## Strategy State Trajectory\n\n");
+    if trajectory.len() <= RECENT_DAYS + 10 {
+        output.push_str(&format!(
+            "Full run ({} decision days):\n\n",
+            trajectory.len()
+        ));
+        for (date, state) in trajectory {
+            output.push_str(&format!("- {} | {}\n", date, state));
+        }
+        return output;
+    }
+
+    let total = trajectory.len() as f64;
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for (_, state) in trajectory {
+        *counts.entry(state.as_str()).or_insert(0) += 1;
+    }
+    let mut counts: Vec<(&str, usize)> = counts.into_iter().collect();
+    counts.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(right.0)));
+
+    output.push_str(&format!(
+        "Run summary: {} decision days. Per-day series stays in `backtest_run.state_trajectory_json`; this report keeps the shape plus the recent window.\n\n",
+        trajectory.len()
+    ));
+    // The newest signal date is never a decision day: the backtest decides on
+    // day i-1 and executes at day i's open, so the last date has no execution
+    // bar yet. Without this note the recent-window tail reads as truncated.
+    output.push_str(
+        "> Decision days end one trading day before the run's signal end date by construction: a decision needs the next day's open to execute. Equity is still marked to the last bar.\n\n",
+    );
+    output.push_str("### State Distribution\n\n");
+    for (state, count) in &counts {
+        output.push_str(&format!(
+            "- {} | {} day(s) | {:.1}%\n",
+            state,
+            count,
+            (*count as f64 / total) * 100.0
+        ));
+    }
+
+    let switches: Vec<(NaiveDate, &str, &str)> = trajectory
+        .windows(2)
+        .filter_map(|pair| {
+            let (_, from_state) = &pair[0];
+            let (to_date, to_state) = &pair[1];
+            (from_state != to_state).then_some((*to_date, from_state.as_str(), to_state.as_str()))
+        })
+        .collect();
+    output.push_str(&format!(
+        "\n### State Switches (last {} of {})\n\n",
+        switches.len().min(RECENT_SWITCHES),
+        switches.len()
+    ));
+    if switches.is_empty() {
+        output.push_str("- none: the state never changed during this run\n");
+    } else {
+        for (date, from_state, to_state) in
+            switches.iter().rev().take(RECENT_SWITCHES).rev()
+        {
+            output.push_str(&format!("- {} | {} -> {}\n", date, from_state, to_state));
+        }
+    }
+
+    output.push_str(&format!("\n### Recent {} Decision Days\n\n", RECENT_DAYS));
+    let start = trajectory.len().saturating_sub(RECENT_DAYS);
+    for (date, state) in &trajectory[start..] {
+        output.push_str(&format!("- {} | {}\n", date, state));
+    }
+    output
+}
+
+/// Human-readable freshness for a data date relative to the report date.
+fn describe_lag(days: i64) -> String {
+    match days {
+        0 => "same day".to_string(),
+        d if d > 0 => format!("{d} day(s) old"),
+        d => format!("{} day(s) ahead", -d),
     }
 }
 
@@ -486,13 +584,49 @@ pub fn render_markdown_report(snapshot: &DashboardSnapshot) -> String {
             ));
         }
         output.push_str(&format!(
-            "- Market Regime Lag: {} day(s)\n",
-            snapshot.regime_stale_days,
+            "- Regime As Of: {} ({})\n- Macro Input As Of: {} ({}; FRED publishes with a 1-4 day lag)\n",
+            snapshot.regime_as_of_date,
+            describe_lag(snapshot.regime_stale_days),
+            snapshot.macro_as_of_date,
+            describe_lag(snapshot.macro_stale_days),
         ));
         // Extract Signal-State Divergence from notes into CRITICAL
         if let Some(note) = trust.notes.iter().find(|n| n.contains("Signal-State Divergence")) {
             let content = note.strip_prefix("Signal-State Divergence: ").unwrap_or(note);
             output.push_str(&format!("- Signal-State Divergence: {}\n", content));
+        }
+        // A recomputed verdict must be visible in the file the user reads, not
+        // only in the CLI output: the whole point is that an earlier report said
+        // something different and the reader may have acted on it.
+        if !snapshot.strategy_revisions.is_empty() {
+            // Newest first: the most recent revision is the one that can still
+            // change what the reader does today; older ones are context.
+            let mut revisions = snapshot.strategy_revisions.iter().collect::<Vec<_>>();
+            revisions.sort_by(|a, b| b.date.cmp(&a.date).then(b.scope.cmp(&a.scope)));
+            let mut lines = revisions
+                .iter()
+                .map(|revision| {
+                    format!(
+                        "{} {} {} {:.0}% -> {} {:.0}%",
+                        revision.date,
+                        revision.scope,
+                        revision.from_state,
+                        revision.from_exposure_pct,
+                        revision.to_state,
+                        revision.to_exposure_pct
+                    )
+                })
+                .collect::<Vec<_>>();
+            let total = lines.len();
+            let shown = total.min(5);
+            let mut summary = lines.drain(..shown).collect::<Vec<_>>().join("; ");
+            if total > shown {
+                summary.push_str(&format!("; +{} older", total - shown));
+            }
+            output.push_str(&format!(
+                "- REVISED VERDICT: {} ({} day(s) recomputed after publication; the earlier report said otherwise)\n",
+                summary, total
+            ));
         }
         output.push_str("\n");
 
@@ -599,10 +733,12 @@ pub fn render_markdown_report(snapshot: &DashboardSnapshot) -> String {
     }
     output.push_str("## Market Regime\n\n");
     output.push_str(&format!(
-        "- Label: {}\n- Regime As Of: {}\n- Regime Lag: {} day(s)\n- Trend Score: {:.2}\n- Liquidity Score: {:.2}\n- Risk Score: {:.2}\n\n",
+        "- Label: {}\n- Regime As Of: {} ({})\n- Macro Input As Of: {} ({}; upstream publication lag, not a stale regime)\n- Trend Score: {:.2}\n- Liquidity Score: {:.2}\n- Risk Score: {:.2}\n\n",
         snapshot.regime_label,
         snapshot.regime_as_of_date,
-        snapshot.regime_stale_days,
+        describe_lag(snapshot.regime_stale_days),
+        snapshot.macro_as_of_date,
+        describe_lag(snapshot.macro_stale_days),
         snapshot.trend_score,
         snapshot.liquidity_score,
         snapshot.risk_score
@@ -610,7 +746,7 @@ pub fn render_markdown_report(snapshot: &DashboardSnapshot) -> String {
     output.push_str("## Environment Layer\n\n");
     if let Some(environment) = &snapshot.environment {
         output.push_str(&format!(
-            "- Label: {}\n- Environment Score: {:.2}\n- Scope: {}\n- Regime As Of: {}\n- Breadth As Of: {}\n- Stress As Of: {}\n- Breadth: {:.2}% ({}/{})\n- Breadth SMA5: {}\n- Breadth 5d Delta: {}\n- Breadth State: {}\n- Liquidity Proxy Score: {:.2}\n- Stress Proxy Score: {:.2}\n- Volume Expansion: {}\n- Turnover Coverage: {}\n\n",
+            "- Label: {}\n- Environment Score: {:.2}\n- Scope: {}\n- Regime As Of: {}\n- Breadth As Of: {}\n- Stress Input As Of: {} (macro input cutoff; stress derives from regime risk, whose VIX feed publishes with a 1-4 day lag)\n- Breadth: {:.2}% ({}/{})\n- Breadth SMA5: {}\n- Breadth 5d Delta: {}\n- Breadth State: {}\n- Liquidity Proxy Score: {:.2}\n- Stress Proxy Score: {:.2}\n- Volume Expansion: {}\n- Turnover Coverage: {}\n\n",
             environment.environment_label,
             environment.environment_score,
             environment.scope,
@@ -742,10 +878,7 @@ pub fn render_markdown_report(snapshot: &DashboardSnapshot) -> String {
             );
         }
         if !backtest.state_trajectory.is_empty() {
-            output.push_str("\n## Strategy State Trajectory\n\n");
-            for (date, state) in &backtest.state_trajectory {
-                output.push_str(&format!("- {} | {}\n", date, state));
-            }
+            output.push_str(&render_state_trajectory(&backtest.state_trajectory));
         }
     } else {
         output.push_str("- No backtest result available\n");
@@ -1002,7 +1135,29 @@ mod tests {
             }),
             load_metrics: None,
             symbol_names: HashMap::new(),
+            strategy_revisions: Vec::new(),
         };
+
+        // A verdict rewritten after publication must be visible in the report
+        // body, not only in the CLI: the reader may have acted on the old one.
+        snapshot.strategy_revisions = vec![
+            core_domain::StrategyRevision {
+                date: NaiveDate::from_ymd_opt(2026, 3, 2).unwrap(),
+                scope: "CN".to_string(),
+                from_state: "DE_RISK".to_string(),
+                to_state: "LEFT_PROBE".to_string(),
+                from_exposure_pct: 55.0,
+                to_exposure_pct: 50.0,
+            },
+            core_domain::StrategyRevision {
+                date: NaiveDate::from_ymd_opt(2026, 3, 18).unwrap(),
+                scope: "CN".to_string(),
+                from_state: "NO_TRADE".to_string(),
+                to_state: "CONFIRM_ADD".to_string(),
+                from_exposure_pct: 25.0,
+                to_exposure_pct: 85.0,
+            },
+        ];
 
         let rendered = render_markdown_report(&snapshot);
 
@@ -1016,6 +1171,60 @@ mod tests {
         assert!(rendered.contains("Proxy only; not full-market stock breadth."));
         assert!(rendered.contains("CN tracked universe | breadth=75.00% | above=3/4"));
         assert!(rendered.contains("status=near_local_high"));
+        // Regime freshness and macro input freshness are separate facts: the
+        // regime row is one day old, its FRED inputs are two days old.
+        assert!(rendered.contains("Regime As Of: 2026-03-19 (1 day(s) old)"));
+        assert!(rendered.contains("Macro Input As Of: 2026-03-18 (2 day(s) old"));
+        assert!(!rendered.contains("Market Regime Lag"));
+        assert!(rendered.contains("Provider Mode: primary"));
+        let revision_line = rendered
+            .lines()
+            .find(|line| line.starts_with("- REVISED VERDICT:"))
+            .expect("revision notice must be rendered");
+        assert!(revision_line.contains("2026-03-18 CN NO_TRADE 25% -> CONFIRM_ADD 85%"));
+        assert!(
+            revision_line.find("2026-03-18").unwrap() < revision_line.find("2026-03-02").unwrap(),
+            "newest revision must come first: {revision_line}"
+        );
+        assert!(revision_line.contains("2 day(s) recomputed"));
+    }
+
+    #[test]
+    fn long_state_trajectory_is_compacted() {
+        let start = NaiveDate::from_ymd_opt(2020, 1, 1).unwrap();
+        let states = ["NoTrade", "LeftProbe", "ConfirmAdd", "FullTrend", "DeRisk"];
+        let trajectory: Vec<(NaiveDate, String)> = (0..1700usize)
+            .map(|index| {
+                (
+                    start + chrono::Duration::days(index as i64),
+                    states[(index / 55) % states.len()].to_string(),
+                )
+            })
+            .collect();
+
+        let rendered = render_state_trajectory(&trajectory);
+
+        assert!(rendered.lines().count() < 80, "report must stay readable");
+        assert!(rendered.contains("### State Distribution"));
+        assert!(rendered.contains("### State Switches"));
+        assert!(rendered.contains("### Recent 30 Decision Days"));
+        // The most recent day must still be visible.
+        assert!(rendered.contains(&format!(
+            "- {} | {}",
+            trajectory.last().unwrap().0,
+            trajectory.last().unwrap().1
+        )));
+    }
+
+    #[test]
+    fn short_state_trajectory_stays_verbatim() {
+        let start = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let trajectory: Vec<(NaiveDate, String)> = (0..5)
+            .map(|index| (start + chrono::Duration::days(index), "NoTrade".to_string()))
+            .collect();
+        let rendered = render_state_trajectory(&trajectory);
+        assert!(rendered.contains("Full run (5 decision days)"));
+        assert!(!rendered.contains("State Distribution"));
     }
 
     #[test]

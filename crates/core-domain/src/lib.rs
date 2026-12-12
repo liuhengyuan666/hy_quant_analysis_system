@@ -395,6 +395,23 @@ pub struct StrategyStateSnapshot {
     pub recommended_position_pct: f64,
 }
 
+/// A published verdict that a later run overwrote.
+///
+/// `strategy_state` is append-only, so a recompute appends a second version and
+/// every reader resolves to the newest one. Without this record, a report for a
+/// date that was recomputed would appear to have always said the new thing —
+/// the reader would have no way to know their earlier decision was based on a
+/// different verdict.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StrategyRevision {
+    pub date: NaiveDate,
+    pub scope: String,
+    pub from_state: String,
+    pub to_state: String,
+    pub from_exposure_pct: f64,
+    pub to_exposure_pct: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlmConfig {
     pub base_url: String,

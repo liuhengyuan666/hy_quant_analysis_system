@@ -34,14 +34,31 @@ pub fn handle_compute_indicators(context: &AppContext, quiet: bool) -> Result<()
     Ok(())
 }
 
-pub fn handle_compute_macro(context: &AppContext, from: NaiveDate, to: NaiveDate, quiet: bool) -> Result<()> {
+pub fn handle_compute_macro(
+    context: &AppContext,
+    from: NaiveDate,
+    to: NaiveDate,
+    recompute_history: bool,
+    quiet: bool,
+) -> Result<()> {
     let label = stage_label(pipeline_stages::STAGE_MACRO);
     let progress_fn = |msg: &str| eprintln!("{}: {}", label, msg);
     let result = if quiet {
-        context.compute_macro_regime(from, to, None)?
+        context.compute_macro_regime(from, to, recompute_history, None)?
     } else {
-        context.compute_macro_regime(from, to, Some(&progress_fn))?
+        context.compute_macro_regime(from, to, recompute_history, Some(&progress_fn))?
     };
+    for revision in &result.revisions {
+        eprintln!(
+            "[revision] {} {}: {} {:.0}% -> {} {:.0}%",
+            revision.date,
+            revision.scope,
+            revision.from_state,
+            revision.from_exposure_pct,
+            revision.to_state,
+            revision.to_exposure_pct
+        );
+    }
     println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(())
 }
@@ -149,6 +166,7 @@ pub fn handle_refresh_all(
     to: Option<NaiveDate>,
     scope: ReportScopeArg,
     run_backtests: bool,
+    recompute_history: bool,
     quiet: bool,
 ) -> Result<()> {
     let progress_callback: Option<Box<dyn Fn(&str) + Send>> = if quiet {
@@ -158,15 +176,29 @@ pub fn handle_refresh_all(
             eprintln!("[refresh] {}", msg);
         }))
     };
-    let result = context.refresh_pipeline(
+    let result = context.refresh_pipeline_with_options(
         to.unwrap_or_else(|| Local::now().date_naive()),
         scope.into(),
         run_backtests,
+        recompute_history,
         None,
         None,
         progress_callback,
     )?;
     println!("{}", serde_json::to_string_pretty(&result)?);
+    if let Some(revisions) = result.macro_revisions() {
+        for revision in revisions {
+            eprintln!(
+                "[revision] {} {}: {} {:.0}% -> {} {:.0}%  (published verdict overwritten by --recompute-history)",
+                revision.date,
+                revision.scope,
+                revision.from_state,
+                revision.from_exposure_pct,
+                revision.to_state,
+                revision.to_exposure_pct
+            );
+        }
+    }
     if !result.success {
         std::process::exit(1);
     }

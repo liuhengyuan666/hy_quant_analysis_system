@@ -61,6 +61,33 @@ pub fn insert_market_regimes(config: &StorageConfig, rows: &[MarketRegimeSnapsho
     Ok(())
 }
 
+/// Keys `(market, date)` that already carry at least one regime row.
+///
+/// Used as the freeze boundary: a routine refresh must not replace a regime row
+/// whose conclusion was already published, because environment and
+/// strategy_state are derived from it and would silently inherit the change.
+pub fn fetch_persisted_regime_keys(
+    config: &StorageConfig,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> Result<std::collections::BTreeSet<(String, NaiveDate)>> {
+    ensure_market_regime_version_columns(config)?;
+    let query = format!(
+        "SELECT DISTINCT market, date FROM quant.market_regime WHERE date BETWEEN '{}' AND '{}' ORDER BY market, date FORMAT TSV",
+        from, to
+    );
+    let body = fetch_clickhouse_text(config, &query)?;
+    let mut keys = std::collections::BTreeSet::new();
+    for line in body.lines().filter(|line| !line.trim().is_empty()) {
+        let mut parts = line.split('\t');
+        let (Some(market), Some(date)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        keys.insert((market.to_string(), NaiveDate::parse_from_str(date, "%Y-%m-%d")?));
+    }
+    Ok(keys)
+}
+
 pub fn fetch_market_regimes(config: &StorageConfig) -> Result<Vec<MarketRegimeSnapshot>> {
     ensure_market_regime_version_columns(config)?;
     let query = "SELECT date,macro_as_of_date,market,trend_score,liquidity_score,risk_score,regime_label FROM quant.market_regime ORDER BY date, computed_at DESC LIMIT 1 BY market, date FORMAT JSONEachRow";

@@ -189,6 +189,14 @@ enum Command {
         scope: ReportScopeArg,
         #[arg(long, default_value_t = true)]
         run_backtests: bool,
+        /// Replace already-published regime / environment / strategy verdicts.
+        ///
+        /// Off by default: a routine refresh only decides dates it has never
+        /// decided before, so yesterday's report stays reproducible. Every
+        /// overwritten verdict is printed as `[revision] ...` so the change is
+        /// attributable rather than silent.
+        #[arg(long, default_value_t = false)]
+        recompute_history: bool,
     },
     /// One-stop daily analysis: Integrity Gate → Research Evidence → Strategy Scores → Risk → Portfolio Action
     DailyAnalysis {
@@ -390,6 +398,8 @@ enum Command {
         from: NaiveDate,
         #[arg(long)]
         to: NaiveDate,
+        #[arg(long, default_value_t = false)]
+        recompute_history: bool,
     },
     #[command(hide = true)]
     ComputeRotation,
@@ -446,17 +456,36 @@ fn main() -> Result<()> {
         Command::SeedUniverse => commands::config::handle_seed_universe(&context)?,
 
         // Daily pipeline
-        Command::MarketRefresh { to, scope, run_backtests, force } => {
-            use chrono::{Datelike, Local, NaiveTime, Timelike};
+        Command::MarketRefresh {
+            to,
+            scope,
+            run_backtests,
+            force,
+            recompute_history,
+        } => {
+            use chrono::{Datelike, Local, NaiveTime};
             let now = Local::now();
             let weekday = now.weekday().num_days_from_monday() < 5;
             let cutoff = NaiveTime::from_hms_opt(15, 10, 0).expect("valid cutoff");
-            if !force && weekday && now.time() < cutoff {
+            // The guard exists to stop *partial same-day* rows from being
+            // written. When the caller pins `--to` to a date that has already
+            // closed, nothing partial can be produced, so the guard must not
+            // block a legitimate back-fill of the previous session.
+            let target_already_closed = to.map(|t| t < now.date_naive()).unwrap_or(false);
+            if !force && weekday && now.time() < cutoff && !target_already_closed {
                 anyhow::bail!(
-                    "market-refresh 在交易日 15:10 前会写入残缺日线（实测 14:50 仅 3/31 标的）；确认要跑请加 --force"
+                    "market-refresh 在交易日 15:10 前会写入残缺日线（实测 14:50 仅 3/31 标的）；\
+                     补已收盘交易日请用 --to <日期>；确认要跑当天请加 --force"
                 );
             }
-            commands::pipeline::handle_refresh_all(&context, to, scope, run_backtests, cli.quiet)?
+            commands::pipeline::handle_refresh_all(
+                &context,
+                to,
+                scope,
+                run_backtests,
+                recompute_history,
+                cli.quiet,
+            )?
         }
         Command::DailyAnalysis { scope, markdown } => {
             commands::pipeline::handle_daily_analysis(&context, scope, cli.quiet)?;
@@ -530,7 +559,7 @@ fn main() -> Result<()> {
         // Config
         Command::IngestDaily { from, to } => commands::pipeline::handle_ingest_daily(&context, from, to, cli.quiet)?,
         Command::ComputeIndicators => commands::pipeline::handle_compute_indicators(&context, cli.quiet)?,
-        Command::ComputeMacro { from, to } => commands::pipeline::handle_compute_macro(&context, from, to, cli.quiet)?,
+        Command::ComputeMacro { from, to, recompute_history } => commands::pipeline::handle_compute_macro(&context, from, to, recompute_history, cli.quiet)?,
         Command::ComputeRotation => commands::pipeline::handle_compute_rotation(&context, cli.quiet)?,
         Command::ComputeStrategyPreferences => commands::pipeline::handle_compute_strategy_preferences(&context, cli.quiet)?,
         Command::ComputeSignals => commands::pipeline::handle_compute_signals(&context, cli.quiet)?,

@@ -4,9 +4,38 @@ use core_domain::{AnalysisScope, EnvironmentSnapshot};
 
 use crate::core::*;
 
+/// Canonicalize `regime_as_of_date` on read.
+///
+/// Rows written before 2026-12-09 stored `regime.macro_as_of_date` in this
+/// column, so a 2026-12-08 environment row claimed "Regime As Of: 2026-12-04"
+/// and read as if the entire regime layer were four days stale. The environment
+/// row is always built from the SAME-day regime row, so the correct value is
+/// the row's own `date`. Applied on read so historical rows do not need a
+/// backfill (the column stays an audit trail of what was written at the time).
+///
+/// `stress_as_of_date` is intentionally left alone: stress derives from
+/// `regime.risk_score`, which does depend on macro inputs, so its macro cutoff
+/// is a genuine upstream publication lag rather than a mis-mapped date.
+fn canonicalize_regime_as_of(row: &mut EnvironmentSnapshot) {
+    row.regime_as_of_date = row.date;
+}
+
+/// Persist environment snapshots.
+///
+/// `replace_existing` is the L0.1 boundary for this table. When `false` (the
+/// default for any routine refresh) rows are appended and the previous version
+/// of a (scope, date) stays on disk as evidence; readers take the newest
+/// `updated_at`. When `true` — only reachable through an explicit
+/// `--recompute-history` — the range is deleted first and rewritten.
+///
+/// Before 2026-12-11 this function ALWAYS deleted the range first. That destroyed
+/// the only witness of *why* 12-10 CN flipped from NO_TRADE 25% to CONFIRM_ADD
+/// 85%: `strategy_state` is append-only so both verdicts survived, but the
+/// environment row that produced the second one replaced the first in place.
 pub fn insert_environment_snapshots(
     config: &StorageConfig,
     rows: &[EnvironmentSnapshot],
+    replace_existing: bool,
 ) -> Result<()> {
     if rows.is_empty() {
         return Ok(());
@@ -30,13 +59,15 @@ pub fn insert_environment_snapshots(
         .map(|scope| format!("'{}'", escape_sql_string(&scope)))
         .collect::<Vec<_>>()
         .join(",");
-    execute_clickhouse_query(
-        config,
-        &format!(
-            "ALTER TABLE quant.environment_snapshot DELETE WHERE scope IN ({}) AND date BETWEEN '{}' AND '{}'",
-            scopes, min_date, max_date
-        ),
-    )?;
+    if replace_existing {
+        execute_clickhouse_query(
+            config,
+            &format!(
+                "ALTER TABLE quant.environment_snapshot DELETE WHERE scope IN ({}) AND date BETWEEN '{}' AND '{}'",
+                scopes, min_date, max_date
+            ),
+        )?;
+    }
 
     let payload = rows
         .iter()
@@ -96,17 +127,17 @@ pub fn fetch_latest_environment_on_or_before(
 ) -> Result<Option<EnvironmentSnapshot>> {
     ensure_environment_snapshot_table(config)?;
     let query = format!(
-        "SELECT date,scope,regime_as_of_date,breadth_as_of_date,stress_as_of_date,breadth_eligible_count,breadth_above_count,breadth_pct,breadth_pct_sma5,breadth_5d_delta,breadth_state,volume_expansion_pct,turnover_coverage_pct,liquidity_proxy_score,stress_proxy_score,environment_score,environment_label FROM quant.environment_snapshot WHERE scope = '{}' AND date <= '{}' ORDER BY date DESC LIMIT 1 FORMAT JSONEachRow",
+        "SELECT date,scope,regime_as_of_date,breadth_as_of_date,stress_as_of_date,breadth_eligible_count,breadth_above_count,breadth_pct,breadth_pct_sma5,breadth_5d_delta,breadth_state,volume_expansion_pct,turnover_coverage_pct,liquidity_proxy_score,stress_proxy_score,environment_score,environment_label FROM quant.environment_snapshot WHERE scope = '{}' AND date <= '{}' ORDER BY date DESC, updated_at DESC LIMIT 1 FORMAT JSONEachRow",
         scope.as_str(), report_date
     );
     let body = fetch_clickhouse_text(config, &query)?;
     let Some(line) = body.lines().find(|line| !line.trim().is_empty()) else {
         return Ok(None);
     };
-    Ok(Some(
-        serde_json::from_str::<EnvironmentSnapshot>(line)
-            .context("failed to parse environment snapshot row")?,
-    ))
+    let mut row = serde_json::from_str::<EnvironmentSnapshot>(line)
+        .context("failed to parse environment snapshot row")?;
+    canonicalize_regime_as_of(&mut row);
+    Ok(Some(row))
 }
 
 pub fn fetch_latest_environment_date_for_scope(
@@ -141,18 +172,24 @@ pub fn fetch_environment_snapshots_for_scope(
 ) -> Result<Vec<EnvironmentSnapshot>> {
     ensure_environment_snapshot_table(config)?;
     let query = format!(
-        "SELECT date,scope,regime_as_of_date,breadth_as_of_date,stress_as_of_date,breadth_eligible_count,breadth_above_count,breadth_pct,breadth_pct_sma5,breadth_5d_delta,breadth_state,volume_expansion_pct,turnover_coverage_pct,liquidity_proxy_score,stress_proxy_score,environment_score,environment_label FROM quant.environment_snapshot WHERE scope = '{}' AND date BETWEEN '{}' AND '{}' ORDER BY date FORMAT JSONEachRow",
+        "SELECT date,scope,regime_as_of_date,breadth_as_of_date,stress_as_of_date,breadth_eligible_count,breadth_above_count,breadth_pct,breadth_pct_sma5,breadth_5d_delta,breadth_state,volume_expansion_pct,turnover_coverage_pct,liquidity_proxy_score,stress_proxy_score,environment_score,environment_label FROM quant.environment_snapshot WHERE scope = '{}' AND date BETWEEN '{}' AND '{}' ORDER BY date, updated_at DESC LIMIT 1 BY date FORMAT JSONEachRow",
         scope.as_str(), from, to
     );
     let body = fetch_clickhouse_text(config, &query)?;
-    parse_json_each_row(&body, "failed to parse environment snapshot row")
+    let mut rows =
+        parse_json_each_row(&body, "failed to parse environment snapshot row")?;
+    rows.iter_mut().for_each(canonicalize_regime_as_of);
+    Ok(rows)
 }
 
 pub fn fetch_all_environment_snapshots(config: &StorageConfig) -> Result<Vec<EnvironmentSnapshot>> {
     ensure_environment_snapshot_table(config)?;
-    let query = "SELECT date,scope,regime_as_of_date,breadth_as_of_date,stress_as_of_date,breadth_eligible_count,breadth_above_count,breadth_pct,breadth_pct_sma5,breadth_5d_delta,breadth_state,volume_expansion_pct,turnover_coverage_pct,liquidity_proxy_score,stress_proxy_score,environment_score,environment_label FROM quant.environment_snapshot ORDER BY date, scope FORMAT JSONEachRow";
+    let query = "SELECT date,scope,regime_as_of_date,breadth_as_of_date,stress_as_of_date,breadth_eligible_count,breadth_above_count,breadth_pct,breadth_pct_sma5,breadth_5d_delta,breadth_state,volume_expansion_pct,turnover_coverage_pct,liquidity_proxy_score,stress_proxy_score,environment_score,environment_label FROM quant.environment_snapshot ORDER BY scope, date, updated_at DESC LIMIT 1 BY scope, date FORMAT JSONEachRow";
     let body = fetch_clickhouse_text(config, query)?;
-    parse_json_each_row(&body, "failed to parse environment snapshot row")
+    let mut rows =
+        parse_json_each_row(&body, "failed to parse environment snapshot row")?;
+    rows.iter_mut().for_each(canonicalize_regime_as_of);
+    Ok(rows)
 }
 
 pub fn fetch_dashboard_available_dates(config: &StorageConfig) -> Result<Vec<NaiveDate>> {
