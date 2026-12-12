@@ -1,0 +1,25 @@
+{
+  "analytics_version": "v1",
+  "conditions": [
+    "srd-strong",
+    "stretch-extreme-crowding-momentum"
+  ],
+  "from": "2026-09-04",
+  "generated_at": "2026-12-03T17:12:59.012547900+00:00",
+  "horizons": [
+    20,
+    60
+  ],
+  "indices": [
+    "manifest.json",
+    "summary.json",
+    "evidence-index.json",
+    "candidate-index.json"
+  ],
+  "reports": [],
+  "schema_version": "v1",
+  "scopes": [
+    "HK"
+  ],
+  "to": "2026-12-03"
+}

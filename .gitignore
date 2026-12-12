@@ -22,6 +22,7 @@ config/fred.*.toml
 # Portfolio Context (user holdings — personal, NOT for public repo)
 config/portfolio.toml
 config/portfolio.*.toml
+config/portfolio.toml.bak-*
 !config/portfolio.toml.example
 
 # Reports / generated outputs
@@ -46,6 +47,7 @@ audit_result.json
 
 # Session artifacts
 .opencode/
+.workbuddy/
 .memguard/backups/
 .omo/run-continuation/
 

@@ -1,0 +1,54 @@
+{
+  "evidence": [
+    {
+      "condition": "srd-strong",
+      "generated_at": "2026-12-03T17:12:59.012522600+00:00",
+      "horizon": 20,
+      "id": "RA-000021",
+      "median_forward_return": 0.0,
+      "occurrences": 0,
+      "positive_ratio": 0.0,
+      "scope": "HK",
+      "status": "candidate",
+      "workspace_path": "workspace\\evidence\\replay\\RA-000021\\body.json"
+    },
+    {
+      "condition": "srd-strong",
+      "generated_at": "2026-12-03T17:12:59.012537400+00:00",
+      "horizon": 60,
+      "id": "RA-000022",
+      "median_forward_return": 0.0,
+      "occurrences": 0,
+      "positive_ratio": 0.0,
+      "scope": "HK",
+      "status": "candidate",
+      "workspace_path": "workspace\\evidence\\replay\\RA-000022\\body.json"
+    },
+    {
+      "condition": "stretch-extreme-crowding-momentum",
+      "generated_at": "2026-12-03T17:12:59.012541700+00:00",
+      "horizon": 20,
+      "id": "RA-000023",
+      "median_forward_return": 0.0,
+      "occurrences": 0,
+      "positive_ratio": 0.0,
+      "scope": "HK",
+      "status": "candidate",
+      "workspace_path": "workspace\\evidence\\replay\\RA-000023\\body.json"
+    },
+    {
+      "condition": "stretch-extreme-crowding-momentum",
+      "generated_at": "2026-12-03T17:12:59.012545400+00:00",
+      "horizon": 60,
+      "id": "RA-000024",
+      "median_forward_return": 0.0,
+      "occurrences": 0,
+      "positive_ratio": 0.0,
+      "scope": "HK",
+      "status": "candidate",
+      "workspace_path": "workspace\\evidence\\replay\\RA-000024\\body.json"
+    }
+  ],
+  "generated_at": "2026-12-03T17:12:59.012590800+00:00",
+  "schema_version": "v1"
+}
