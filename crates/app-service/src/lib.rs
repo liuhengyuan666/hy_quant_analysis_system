@@ -2611,6 +2611,56 @@ impl AppContext {
         if scoped_instruments.is_empty() {
             return Ok(Vec::new());
         }
+        // Batched completeness inputs: 6 grouped queries instead of
+        // ~5 queries per date. The per-date loop used to fire ~11k
+        // short-lived HTTP connections across full history and
+        // exhausted Windows ephemeral ports (os error 10048/10055).
+        // groupUniqArray returns the distinct symbol set per date; we
+        // intersect locally with the per-date trading set, which is
+        // exactly what the old per-date count(DISTINCT ... IN symbols)
+        // queries computed. NOTE: the old signal-stage count had NO
+        // symbol restriction (analysis_scope filter only), so it keeps
+        // using the raw set size — that looseness is preserved verbatim
+        // here; this commit must not change completeness semantics.
+        let signal_sets = market_store::fetch_date_symbol_sets(
+            &self.storage,
+            "signal_snapshot",
+            Some(("analysis_scope", scope_label(scope))),
+            &available_dates,
+        )?;
+        let rotation_sets = market_store::fetch_date_symbol_sets(
+            &self.storage,
+            "rotation_rank",
+            None,
+            &available_dates,
+        )?;
+        let daily_bar_sets = market_store::fetch_date_symbol_sets(
+            &self.storage,
+            "daily_bar",
+            None,
+            &available_dates,
+        )?;
+        let regime_dates = market_store::fetch_existing_dates_with_filter(
+            &self.storage,
+            "market_regime",
+            "market",
+            scope_label(scope),
+            &available_dates,
+        )?;
+        let environment_dates = market_store::fetch_existing_dates_with_filter(
+            &self.storage,
+            "environment_snapshot",
+            "scope",
+            scope_label(scope),
+            &available_dates,
+        )?;
+        let state_dates = market_store::fetch_existing_dates_with_filter(
+            &self.storage,
+            "strategy_state",
+            "scope",
+            scope_label(scope),
+            &available_dates,
+        )?;
         let mut scoped_dates = Vec::new();
         for date in available_dates {
             let trading_symbols: Vec<String> = scoped_instruments
@@ -2622,41 +2672,20 @@ impl AppContext {
             if expected_count == 0 {
                 continue;
             }
-            let signal_count = market_store::fetch_distinct_entity_count_for_date_with_filter(
-                &self.storage,
-                "signal_snapshot",
-                "symbol",
-                "analysis_scope",
-                scope_label(scope),
-                date,
-            )?;
-            let rotation_count = if trading_symbols.is_empty() {
-                0
-            } else {
-                market_store::fetch_distinct_entity_count_for_date_in_symbols(
-                    &self.storage,
-                    "rotation_rank",
-                    "symbol",
-                    &trading_symbols,
-                    date,
-                )?
-            };
-            let has_regime =
-                market_store::fetch_latest_market_regime_on_or_before(&self.storage, date, scope)?
-                    .is_some();
-            let has_environment =
-                market_store::fetch_latest_environment_on_or_before(&self.storage, date, scope)?
-                    .is_some();
-            let has_strategy_state =
-                market_store::fetch_latest_strategy_state_on_or_before(&self.storage, date, scope)?
-                    .is_some();
-            let daily_bar_count = market_store::fetch_distinct_entity_count_for_date_in_symbols(
-                &self.storage,
-                "daily_bar",
-                "symbol",
-                &trading_symbols,
-                date,
-            )?;
+            let trading_set: std::collections::HashSet<&str> =
+                trading_symbols.iter().map(|s| s.as_str()).collect();
+            let scoped_symbol_count =
+                |sets: &std::collections::HashMap<chrono::NaiveDate, std::collections::HashSet<String>>| {
+                    sets.get(&date)
+                        .map(|syms| syms.iter().filter(|s| trading_set.contains(s.as_str())).count())
+                        .unwrap_or(0)
+                };
+            let signal_count = signal_sets.get(&date).map(|syms| syms.len()).unwrap_or(0);
+            let rotation_count = scoped_symbol_count(&rotation_sets);
+            let daily_bar_count = scoped_symbol_count(&daily_bar_sets);
+            let has_regime = regime_dates.contains(&date);
+            let has_environment = environment_dates.contains(&date);
+            let has_strategy_state = state_dates.contains(&date);
             if signal_count >= expected_count
                 && rotation_count >= expected_count
                 && daily_bar_count >= expected_count
@@ -2923,6 +2952,10 @@ impl AppContext {
             .iter()
             .filter(|row| row.status == "healthy")
             .count();
+        let fallback_verified_symbols = summaries
+            .iter()
+            .filter(|row| row.status == "fallback_verified")
+            .count();
         let review_symbols = summaries
             .iter()
             .filter(|row| row.status == "review")
@@ -2988,6 +3021,7 @@ impl AppContext {
             latest_gate_freshest_market_date_complete,
             checked_symbols: summaries.len(),
             healthy_symbols,
+            fallback_verified_symbols,
             review_symbols,
             critical_symbols,
             healthy_macro_sources,
@@ -5254,12 +5288,13 @@ impl AppContext {
             "DEGRADED"
         };
         format!(
-            "\n## 数据完整性（Integrity）\n\n- 状态：{}\n- 最新市场日期：{:?}（标的覆盖 {}/{}）\n- 健康标的 {}，待复核 {}，异常 {}\n",
+            "\n## 数据完整性（Integrity）\n\n- 状态：{}\n- 最新市场日期：{:?}（标的覆盖 {}/{}）\n- 健康标的 {}（双源一致），备用源已验证 {}（主源探测失败但备用源复现一致，属基建告警非数据告警），待复核 {}，异常 {}\n",
             status,
             health.freshest_market_date,
             health.symbols_on_freshest_market_date,
             health.checked_symbols,
             health.healthy_symbols,
+            health.fallback_verified_symbols,
             health.review_symbols,
             health.critical_symbols,
         )

@@ -56,6 +56,13 @@ pub struct TrustSummary {
     pub data_health_generated_at: Option<String>,
     pub data_health_review_symbols: Option<usize>,
     pub data_health_critical_symbols: Option<usize>,
+    /// Symbols verified against the secondary provider only (primary probe failed).
+    #[serde(default)]
+    pub data_health_fallback_verified_symbols: Option<usize>,
+    /// True when the primary provider is down for every checked symbol. This is
+    /// an infrastructure alarm, not a data-quality one.
+    #[serde(default)]
+    pub provider_degraded: bool,
     pub data_health_review_macro_sources: Option<usize>,
     pub data_health_critical_macro_sources: Option<usize>,
     pub signal_analysis_scope: Option<String>,
@@ -147,6 +154,10 @@ pub struct DataHealthSummary {
     pub latest_gate_freshest_market_date_complete: bool,
     pub checked_symbols: usize,
     pub healthy_symbols: usize,
+    /// Symbols where the primary provider probe failed but the secondary source
+    /// reproduced the stored bars — an infrastructure alarm, not a data one.
+    #[serde(default)]
+    pub fallback_verified_symbols: usize,
     pub review_symbols: usize,
     pub critical_symbols: usize,
     pub healthy_macro_sources: usize,
@@ -518,12 +529,23 @@ pub fn render_markdown_report(snapshot: &DashboardSnapshot) -> String {
                 .unwrap_or_else(|| "N/A".to_string()),
         ));
         output.push_str(&format!(
-            "- Data Health: Review Symbols: {}, Critical Symbols: {}, Review Macro Sources: {}, Critical Macro Sources: {}\n\n",
+            "- Data Health: Review Symbols: {}, Critical Symbols: {}, Fallback-Verified Symbols: {}, Review Macro Sources: {}, Critical Macro Sources: {}\n",
             trust.data_health_review_symbols.map(|v| v.to_string()).unwrap_or_else(|| "N/A".to_string()),
             trust.data_health_critical_symbols.map(|v| v.to_string()).unwrap_or_else(|| "N/A".to_string()),
+            trust.data_health_fallback_verified_symbols.map(|v| v.to_string()).unwrap_or_else(|| "N/A".to_string()),
             trust.data_health_review_macro_sources.map(|v| v.to_string()).unwrap_or_else(|| "N/A".to_string()),
             trust.data_health_critical_macro_sources.map(|v| v.to_string()).unwrap_or_else(|| "N/A".to_string()),
         ));
+        let provider_mode = if trust.provider_degraded {
+            "fallback-verified (primary provider unreachable; local bars re-checked against the secondary source)"
+        } else if trust.data_health_fallback_verified_symbols.is_none()
+            && trust.data_health_review_symbols.is_none()
+        {
+            "unknown (full provider probe deferred for report speed; run `data-health`)"
+        } else {
+            "primary"
+        };
+        output.push_str(&format!("- Provider Mode: {}\n\n", provider_mode));
 
         // Trust Evidence Basis (conditional, informational)
         if snapshot.report_date != snapshot.latest_available_date {
@@ -748,7 +770,7 @@ pub fn render_data_health_report(summary: &DataHealthSummary) -> String {
     ));
     output.push_str("## Summary\n\n");
     output.push_str(&format!(
-        "- Canonical Adjustment: {}\n- Freshest Market Date: {}\n- Latest-Day Coverage: {}/{}\n- Latest-Day Complete: {}\n- Report-Gate Latest-Day Coverage: {}/{}\n- Report-Gate Latest-Day Complete: {}\n- Checked Symbols: {}\n- Healthy Symbols: {}\n- Review Symbols: {}\n- Critical Symbols: {}\n- Healthy Macro Sources: {}\n- Review Macro Sources: {}\n- Critical Macro Sources: {}\n\n",
+        "- Canonical Adjustment: {}\n- Freshest Market Date: {}\n- Latest-Day Coverage: {}/{}\n- Latest-Day Complete: {}\n- Report-Gate Latest-Day Coverage: {}/{}\n- Report-Gate Latest-Day Complete: {}\n- Checked Symbols: {}\n- Healthy Symbols (both providers agree): {}\n- Fallback-Verified Symbols (primary down, secondary agrees): {}\n- Review Symbols: {}\n- Critical Symbols: {}\n- Healthy Macro Sources: {}\n- Review Macro Sources: {}\n- Critical Macro Sources: {}\n\n",
         summary.canonical_adjustment,
         summary
             .freshest_market_date
@@ -762,6 +784,7 @@ pub fn render_data_health_report(summary: &DataHealthSummary) -> String {
         if summary.latest_gate_freshest_market_date_complete { "yes" } else { "no" },
         summary.checked_symbols,
         summary.healthy_symbols,
+        summary.fallback_verified_symbols,
         summary.review_symbols,
         summary.critical_symbols,
         summary.healthy_macro_sources,
@@ -909,6 +932,8 @@ mod tests {
                 data_health_generated_at: Some("2026-03-20T12:00:00+00:00".to_string()),
                 data_health_review_symbols: Some(2),
                 data_health_critical_symbols: Some(0),
+                data_health_fallback_verified_symbols: Some(0),
+                provider_degraded: false,
                 data_health_review_macro_sources: Some(1),
                 data_health_critical_macro_sources: Some(0),
                 signal_analysis_scope: Some("GLOBAL".to_string()),
@@ -992,6 +1017,7 @@ mod tests {
             latest_gate_freshest_market_date_complete: true,
             checked_symbols: 22,
             healthy_symbols: 14,
+            fallback_verified_symbols: 0,
             review_symbols: 8,
             critical_symbols: 0,
             healthy_macro_sources: 0,
