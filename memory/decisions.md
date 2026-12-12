@@ -1067,8 +1067,6 @@ Continue Shadow Production observation while entering an additive Evidence Infra
 
 **Status:** Accepted
 
-（编号从 118 起：ADR-116/117 在 2026-12-05 的规划笔记里已被预定给「姿态与仓位解耦」「宏观本土化」，避免同号不同义。）
-
 ### Context
 State-machine jitter (490 switches over 1,759 decision days) costs the user nothing in practice: DeRisk never force-sells and the P0 step lock caps adds. The daily damage happens elsewhere — 14:20–14:50, when the user wants to act and invents a reason. `analyze_preclose` is a candidate-scanning pipeline wired into refresh paths; too heavy and too side-effectful to run as a mid-session interrupt.
 

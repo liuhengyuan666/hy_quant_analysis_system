@@ -182,3 +182,17 @@ The runtime regenerates these markdown files from its own index, and that index 
 
 ### Prevention
 Commit ADRs and traps in the same session they are written; git is the authority and the markdown is a cache. Open any memory-touching session with `git status memory/` and read the diff before appending, instead of trusting the file's tail.
+
+## Trap: MemGuard v0.6.0 Rewrites memory/*.md From Its In-Process Index, So Append-Only Edits Keep Disappearing
+
+### Context
+2026-12-12/13, two WorkBuddy sessions touched the same project memory. Session A appended ADR-118/119/120 and four traps and committed them. Session B (this one) opened at 00:00:58; its memguard-mcp process loaded .memguard/runtime_state.json, which was already stale (indexed only up to ADR-115). At 00:01:11 a bootstrap wrote that stale index back over memory/decisions.md and memory/traps.md: 67 and 59 lines of pure end-of-file deletion, ADR-118/119/120 and 4 traps gone from disk while git HEAD still had them.
+
+### Root Cause
+memguard-mcp 0.6.0 keeps the memory index in process RAM for the whole connection lifetime and never re-reads memory/*.md while alive. bootstrap() serialises that RAM index back to the markdown files. Therefore: (a) markers of staleness are invisible - it reports cache_status Healthy; (b) `git checkout` alone does NOT fix it, because the very next bootstrap re-truncates from the same stale RAM index (verified twice); (c) deleting .memguard/*.json alone does NOT fix it either - the live process simply rewrote byte-identical 9098/495192-byte caches from RAM; (d) inserting the missing ADR-116/117 stubs did not help - the process never parsed the file, adr_count stayed 78 and the stubs were overwritten. Also note the write-back is schema-only: a free-form parenthetical between `**Status:**` and `### Context` is silently dropped even when the index is correct.
+
+### Solution
+1) Kill the resident process: `Get-Process memguard-mcp | Stop-Process -Force`. 2) `git checkout -- memory/decisions.md memory/traps.md` (git is the authority; the .md files are a cache). 3) `rm -f .memguard/runtime_state.json .memguard/search_index.json`. 4) Let the next MCP start rebuild from the restored markdown - the runtime respawns on the next tool call, and it then indexes correctly (verified: adr_count 78 to 81, traps 12 to 16, latest_adr ADR-115 to ADR-120, and query_memory returned ADR-118 again). 5) Never run two memory-touching sessions against one project concurrently.
+
+### Prevention
+Check `git status memory/` and `git diff --numstat memory/` at the START of any memory-touching session, before the first memguard call - a pure-deletion diff means the runtime already clobbered the files. Commit ADRs and traps in the same session they are written. Treat any bootstrap() result whose adr_count/trap_count did not move after you appended entries as proof the process is serving a frozen index, not as proof your edit failed.
