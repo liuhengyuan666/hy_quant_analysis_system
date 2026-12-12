@@ -167,7 +167,9 @@ impl ContextBuilder {
     }
 
     fn build_regime_context(snapshot: &DashboardSnapshot) -> RegimeContext {
-        // Confidence decays with staleness: fresh data = high confidence
+        // Confidence decays with staleness of the regime row itself. The macro
+        // input date is tracked separately: FRED publishes with a 1-4 day lag,
+        // which says nothing about whether the label is current.
         let freshness = (1.0 - snapshot.regime_stale_days as f64 / 10.0).clamp(0.0, 1.0);
         let trend_confidence = snapshot.trend_score / 100.0;
         let confidence = (trend_confidence * freshness).clamp(0.2, 1.0);
@@ -175,7 +177,7 @@ impl ContextBuilder {
         RegimeContext {
             current: snapshot.regime_label.clone(),
             confidence,
-            macro_stale_days: snapshot.regime_stale_days.max(0) as i32,
+            macro_stale_days: snapshot.macro_stale_days.max(0) as i32,
         }
     }
 

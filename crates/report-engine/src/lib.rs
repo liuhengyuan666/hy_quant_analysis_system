@@ -18,8 +18,19 @@ pub struct DashboardSnapshot {
     pub scope: String,
     pub report_date: String,
     pub latest_available_date: String,
+    /// Date the regime row itself was computed for. Freshness of the market
+    /// state is measured against this.
     pub regime_as_of_date: String,
+    /// `report_date - regime_as_of_date`, in calendar days.
     pub regime_stale_days: i64,
+    /// Date of the macro inputs the regime was built from. FRED publishes with
+    /// a 1–4 day lag, so this is normally older than `regime_as_of_date`; it is
+    /// an upstream publication delay, not a stale regime.
+    #[serde(default)]
+    pub macro_as_of_date: String,
+    /// `report_date - macro_as_of_date`, in calendar days.
+    #[serde(default)]
+    pub macro_stale_days: i64,
     pub regime_label: String,
     pub trend_score: f64,
     pub liquidity_score: f64,
@@ -262,8 +273,10 @@ pub fn build_dashboard_snapshot(
         scope: "GLOBAL".to_string(),
         report_date: report_date.to_string(),
         latest_available_date: latest_available_date.to_string(),
-        regime_as_of_date: regime.macro_as_of_date.to_string(),
-        regime_stale_days: (report_date - regime.macro_as_of_date).num_days(),
+        regime_as_of_date: regime.date.to_string(),
+        regime_stale_days: (report_date - regime.date).num_days(),
+        macro_as_of_date: regime.macro_as_of_date.to_string(),
+        macro_stale_days: (report_date - regime.macro_as_of_date).num_days(),
         regime_label: regime.regime_label.clone(),
         trend_score: regime.trend_score,
         liquidity_score: regime.liquidity_score,
@@ -342,8 +355,10 @@ pub fn build_dashboard_snapshot_for_date(
         scope: scope.to_string(),
         report_date: report_date.to_string(),
         latest_available_date: latest_available_date.to_string(),
-        regime_as_of_date: regime.macro_as_of_date.to_string(),
-        regime_stale_days: (report_date - regime.macro_as_of_date).num_days(),
+        regime_as_of_date: regime.date.to_string(),
+        regime_stale_days: (report_date - regime.date).num_days(),
+        macro_as_of_date: regime.macro_as_of_date.to_string(),
+        macro_stale_days: (report_date - regime.macro_as_of_date).num_days(),
         regime_label: regime.regime_label.clone(),
         trend_score: regime.trend_score,
         liquidity_score: regime.liquidity_score,
@@ -850,12 +865,14 @@ mod tests {
 
     #[test]
     fn render_markdown_report_includes_watchlist_breadth_section() {
-        let snapshot = DashboardSnapshot {
+        let mut snapshot = DashboardSnapshot {
             scope: "GLOBAL".to_string(),
             report_date: "2026-03-20".to_string(),
             latest_available_date: "2026-03-20".to_string(),
             regime_as_of_date: "2026-03-19".to_string(),
             regime_stale_days: 1,
+            macro_as_of_date: "2026-03-18".to_string(),
+            macro_stale_days: 2,
             regime_label: "risk_on".to_string(),
             trend_score: 72.0,
             liquidity_score: 60.0,

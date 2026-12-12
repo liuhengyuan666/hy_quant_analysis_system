@@ -1613,7 +1613,16 @@ impl AppContext {
                 rows.push(EnvironmentSnapshot {
                     date,
                     scope: scope_label(scope).to_string(),
-                    regime_as_of_date: regime.macro_as_of_date,
+                    // The environment row is built from the SAME-day regime row
+                    // (`regime_by_key.get(scope, date)`), so the regime reference
+                    // is `regime.date`, never its macro input date. Until
+                    // 2026-12-09 this field recorded `regime.macro_as_of_date`,
+                    // which made a 12-08 environment row claim "Regime As Of:
+                    // 2026-12-04" and read as if the whole regime layer were stale.
+                    // Stress DOES depend on macro (VIX -> regime.risk_score), so
+                    // `stress_as_of_date` keeps the macro cutoff -- that one is a
+                    // genuine upstream publication lag, not a mis-mapped date.
+                    regime_as_of_date: regime.date,
                     breadth_as_of_date: date,
                     stress_as_of_date: regime.macro_as_of_date,
                     breadth_eligible_count: metrics.current.eligible_count,
