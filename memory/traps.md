@@ -124,16 +124,44 @@ Clamp only the ClickHouse query lower bound to 1970-01-01, while preserving the 
 ### Prevention
 Whenever an unbounded read becomes a bounded typed-storage query, audit every caller for sentinels outside the storage type range. Test query bounds separately from semantic window bounds.
 
-## Trap: Degrading an Intraday Quote to 0% Turns a Broken Feed into "No Trigger"
+## Trap: Windows PowerShell 5.1 Decodes Native Stdout With the OEM Code Page
 
 ### Context
-The 14:30 checker exists to answer "is anything triggered right now". Its caller is the user's own impatience, not a pipeline that can retry later.
+`scripts/intraday-check.ps1` must capture a Chinese verdict printed by a Rust binary and file it under `reports/intraday/`.
 
 ### Root Cause
-Every other consumer in this repo treats a partial or failed quote response as "nothing to say" (empty map, neutral 0%). Reusing that convention here would make an outage indistinguishable from a calm day: the single worst outcome for a discipline tool, because it silently grants permission to trade.
+`$out = & $exe ... | Out-String` does not hand you the child's bytes. Windows PowerShell 5.1 decodes a native command's stdout with `[Console]::OutputEncoding`, which is OEM 936 on a Chinese Windows, so UTF-8 arrives as `闈炰氦鏄撴棩`; re-encoding that string as UTF-8 makes the mojibake permanent. Setting `[Console]::OutputEncoding` inside a hidden/no-console run is not reliable either. The obvious fix, `Start-Process -RedirectStandardOutput`, then fails on its own: its internal environment dictionary is case-insensitive, so a host defining both `HTTPS_PROXY` and `https_proxy` throws「已添加项。字典中的关键字…」.
 
 ### Solution
-`execution_engine::live_quotes` returns an explicit `missing` list, refuses symbols whose price is 0 (suspended / not opened), normalises the venue timestamp (`20261211161409` and `2026/12/11 16:08:58`) into a real session date, and the caller aborts with exit code 2 and the text "今天的结论是未校验，不是无触发" when the session date is not today.
+Stop capturing. `quant-cli intraday-check --log-dir` writes `<date>.txt` and `latest.txt` itself; the wrapper reads `latest.txt` back with `[System.IO.File]::ReadAllText(path, UTF8)` and borrows only the first line for `run.log`. Related: `Add-Content -Encoding utf8` writes a BOM on first append in PS 5.1 — use `[System.IO.File]::AppendAllText` with `UTF8Encoding($false)`.
 
 ### Prevention
-When a new tool's job is to *permit* or *forbid* an action, never let its data layer borrow a convention designed for best-effort reporting. Test the failure path (missing symbol, stale session date, suspended price) as a first-class assertion, not as an afterthought.
+When a scheduler needs text out of a Windows child process, let the child write the file and let the parent read bytes with an explicit encoding. Never let the shell be the decoder.
+
+## Trap: A Scheduled Release Binary Is Only Refreshed by `cargo build --release`
+
+### Context
+The 14:35 task executes `target/release/quant-cli.exe` directly.
+
+### Root Cause
+`cargo check` and `cargo test` refresh nothing in `target/release`. A threshold change plus a green test run leaves the scheduled task grading today's book with last week's numbers — and the wrong answer will look exactly like a calm day.
+
+### Solution
+The artifact header prints `# binary built <time>` (read from the executable's mtime by the program itself), so a stale binary is visible in the first file anyone opens.
+
+### Prevention
+Any scheduler calling a compiled artifact should record that artifact's build time in what it produces. A number without provenance is how a stale binary survives for weeks.
+
+## Trap: A Holiday Calendar Has An Expiry Date
+
+### Context
+`config/calendars/cn_holidays.json` is what makes a non-trading day exit 4 instead of 2.
+
+### Root Cause
+The file currently ends at 2026. From 2027 onwards every weekday looks like a session, so a holiday becomes "quote is stale" — exit 2, i.e. a false outage rather than a quiet skip. Not silent, but noisy enough to erode trust in the code.
+
+### Solution
+The gate backs off to a live error rather than inventing a verdict, so the failure is visible; extend the JSON before the next calendar year.
+
+### Prevention
+Any "no session today" decision reads from a data file with a last date. Treat that last date as a scheduled maintenance item, not a detail.

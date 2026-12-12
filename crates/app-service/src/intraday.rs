@@ -347,6 +347,41 @@ impl IntradayCheckReport {
     }
 }
 
+/// Today is not a session at all: weekend, or a configured CN holiday.
+///
+/// This is deliberately a *typed* error rather than one more `anyhow` string.
+/// The caller is a scheduled task, and a scheduler that cannot tell "nothing to
+/// do today" from "the feed failed" will learn to ignore both — which is the
+/// silent-skip failure this tool exists to prevent, one level up.
+#[derive(Debug)]
+pub struct NotApplicable(pub String);
+
+impl std::fmt::Display for NotApplicable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotApplicable {}
+
+/// Calendar gate, decided before any network call.
+///
+/// On a Saturday there is nothing to judge, and asking the quote endpoint would
+/// only manufacture a misleading "stale quote" error that looks like a feed
+/// outage. The calendar settles it for free and says so in its own words.
+fn session_gate(
+    calendar: &core_domain::calendar::TradingCalendar,
+    today: NaiveDate,
+) -> Result<()> {
+    if calendar.is_trading_day(&core_domain::Market::Cn, today) {
+        return Ok(());
+    }
+    Err(NotApplicable(format!(
+        "非交易日：{today} 不是 A 股交易日（周末或休市），不做盘中判定"
+    ))
+    .into())
+}
+
 fn shanghai_today() -> NaiveDate {
     let offset = chrono::FixedOffset::east_opt(8 * 3600).expect("+08:00");
     chrono::Utc::now().with_timezone(&offset).date_naive()
@@ -405,6 +440,10 @@ impl AppContext {
             }
         }
 
+        // Calendar first: a non-trading day needs no quote at all.
+        let today = shanghai_today();
+        session_gate(&self.calendar, today)?;
+
         let batch = fetch_live_quotes(&symbols, QUOTE_TIMEOUT)
             .map_err(|error| anyhow!("行情未就绪：{error}"))?;
         if !batch.missing.is_empty() {
@@ -416,9 +455,9 @@ impl AppContext {
             ));
         }
 
-        // Freshness: a quote dated yesterday is not an intraday reading. This is
-        // a distinct failure from "fetch failed" and gets a distinct message.
-        let today = shanghai_today();
+        // Freshness: a quote dated yesterday is not an intraday reading. Now
+        // that the calendar has confirmed today *is* a session, this can no
+        // longer be a disguised "market closed" — it is a real feed problem.
         let stale: Vec<String> = batch
             .quotes
             .values()
@@ -432,7 +471,7 @@ impl AppContext {
                 .filter_map(|quote| quote.session_date)
                 .max();
             return Err(anyhow!(
-                "行情未就绪：今天是 {today}，但交易所时点最新只到 {}（{}）。非交易日或尚未开盘，不做盘中判定",
+                "行情未就绪：今天是 {today}（A 股交易日），但交易所时点最新只到 {}（{}）。行情源没有给出今日数据，不做盘中判定",
                 newest.map(|d| d.to_string()).unwrap_or_else(|| "未知".to_string()),
                 stale.join(", ")
             ));
@@ -632,10 +671,10 @@ fn group_notes(notes: &[Note]) -> Vec<String> {
 pub fn render_intraday_check(report: &IntradayCheckReport) -> String {
     let mut out = String::new();
     if report.is_clear() {
-        out.push_str("14:30 校验完成：无触发条件，今日不动\n");
+        out.push_str("盘中校验完成：无触发条件，今日不动\n");
     } else {
         out.push_str(&format!(
-            "14:30 校验：{} 项触发 — 只处理这些，不要临时加戏\n",
+            "盘中校验：{} 项触发 — 只处理这些，不要临时加戏\n",
             report.hits.len()
         ));
     }
@@ -868,7 +907,39 @@ mod tests {
         };
         let rendered = render_intraday_check(&report);
         let first = rendered.lines().next().unwrap();
-        assert_eq!(first, "14:30 校验完成：无触发条件，今日不动");
+        assert_eq!(first, "盘中校验完成：无触发条件，今日不动");
         assert!(rendered.contains("余 7.91pp"));
+    }
+
+    /// A weekend must be reported as "nothing to do", not as a feed failure.
+    /// Every scheduled run on a Saturday would otherwise look like an outage.
+    #[test]
+    fn weekend_is_not_applicable_not_unverified() {
+        let calendar = core_domain::calendar::TradingCalendar::default();
+        let saturday = NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
+        let error = session_gate(&calendar, saturday).unwrap_err();
+        assert!(
+            error.downcast_ref::<NotApplicable>().is_some(),
+            "expected NotApplicable, got {error}"
+        );
+        assert!(error.to_string().contains("非交易日"));
+    }
+
+    #[test]
+    fn plain_weekday_passes_the_gate() {
+        let calendar = core_domain::calendar::TradingCalendar::default();
+        let monday = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        assert!(session_gate(&calendar, monday).is_ok());
+    }
+
+    #[test]
+    fn configured_holiday_is_not_applicable() {
+        let mut holidays = std::collections::HashSet::new();
+        holidays.insert(NaiveDate::from_ymd_opt(2026, 12, 14).unwrap());
+        let calendar =
+            core_domain::calendar::TradingCalendar::new(holidays, Default::default());
+        let monday = NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        let error = session_gate(&calendar, monday).unwrap_err();
+        assert!(error.downcast_ref::<NotApplicable>().is_some());
     }
 }

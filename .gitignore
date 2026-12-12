@@ -28,6 +28,8 @@ config/portfolio.toml.bak-*
 # Reports / generated outputs
 /reports/*.md
 /reports/*.png
+# Intraday check runtime logs (one file per trading day; not source)
+/reports/intraday/
 
 # IDE / OS
 /.idea/

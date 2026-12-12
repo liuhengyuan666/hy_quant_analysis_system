@@ -253,6 +253,13 @@ enum Command {
     IntradayCheck {
         #[arg(long, value_enum, default_value_t = ReportScopeArg::Global)]
         scope: ReportScopeArg,
+        /// Write the dated artifact here (created if missing).
+        ///
+        /// The program writes it, not the caller: a scheduler on a Chinese
+        /// Windows would otherwise decode this process's UTF-8 stdout with the
+        /// OEM code page and file a mojibake log.
+        #[arg(long)]
+        log_dir: Option<std::path::PathBuf>,
     },
     /// Check provider health and data completeness
     DataHealth,
@@ -516,7 +523,9 @@ fn main() -> Result<()> {
         // Deep analysis
         Command::StrategyPerspectives { symbol, date, scope, mode, scenario } => commands::research::handle_strategy_perspectives(&context, symbol, date, scope, mode, scenario)?,
         Command::PortfolioDecision { scope } => commands::execution::handle_portfolio_decision(&context, scope.into())?,
-        Command::IntradayCheck { scope } => commands::intraday::handle_intraday_check(&context, scope.into())?,
+        Command::IntradayCheck { scope, log_dir } => {
+            commands::intraday::handle_intraday_check(&context, scope.into(), log_dir)?
+        }
         Command::DataHealth => commands::diagnostics::handle_data_health(&context)?,
 
         // Evidence & validation

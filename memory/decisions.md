@@ -1063,14 +1063,40 @@ Continue Shadow Production observation while entering an additive Evidence Infra
 
 **Tags:** rv1, evidence-infrastructure, historical-provenance, as-of, episode-evaluation, path-metrics, observation
 
-## ADR-116: 14:30 Read-Only Intraday Checker
+## ADR-118: Intraday Check is Read-Only, and Its Exit Code is a Contract
+
+**Status:** Accepted
+
+（编号从 118 起：ADR-116/117 在 2026-12-05 的规划笔记里已被预定给「姿态与仓位解耦」「宏观本土化」，避免同号不同义。）
+
+### Context
+State-machine jitter (490 switches over 1,759 decision days) costs the user nothing in practice: DeRisk never force-sells and the P0 step lock caps adds. The daily damage happens elsewhere — 14:20–14:50, when the user wants to act and invents a reason. `analyze_preclose` is a candidate-scanning pipeline wired into refresh paths; too heavy and too side-effectful to run as a mid-session interrupt.
+
+### Decision
+A separate read-only checker (`quant-cli intraday-check`, `app_service::intraday`), with three boundaries enforced in code rather than in prose:
+
+1. **Read-only.** Only `portfolio.toml`, the frozen nightly `signal_snapshot` labels and one batched quote request. Never `market-refresh`, never a ClickHouse write, so a mid-session run cannot inject a half-built bar.
+2. **Two checks, no re-scoring.** Core holdings against the tranche unlock line (`pnl_anchor_pct − 8pp`) and the −15% thesis re-check; trend holdings against the 15/25/40 ladder, turn-to-profit, the −25% deep-loss line, plus any standing `SELL`/`REDUCE`. Estimated P&L *compounds* today's move onto the fund's own holding return — never summed, never derived from fund cost basis versus index points.
+3. **No silent degradation.** Any quote failure, missing symbol, suspended price (0) or non-today venue timestamp aborts; the tool never reports a verdict it could not compute.
+
+Later refinement (this ADR's second half): the exit code became a four-way contract — 0 clean / 3 triggered / 2 unverified / 4 not applicable — because a scheduler can only read numbers. Non-trading days are a typed `NotApplicable` error decided by `TradingCalendar` **before** the quote request; previously a Saturday emitted "行情未就绪 … 非交易日或尚未开盘", i.e. it read as an outage, and 100+ false outages a year is how a gate stops being read.
+
+**Tags:** rv2, intraday, discipline, read-only, exit-code-contract, l4
+
+## ADR-119: The Schedule Lives in the OS, Not in the Binary
 
 **Status:** Accepted
 
 ### Context
-State-machine jitter (490 switches / 1,759 decision days) currently costs the user nothing in practice because DeRisk never force-sells and the P0 step lock caps adds. The real daily damage happens in a different window: 14:20–14:50, when the user wants to act and invents a reason. Existing `analyze_preclose` is a candidate-scanning pipeline that fetches snapshots, enriches MA5/volume, and is wired into refresh paths; it is too heavy and too side-effectful to run as a mid-session interrupt.
+ADR-118 left the check manual. The gap is not judgement but attendance: at 14:35 the person who needs the verdict is also the one least likely to go looking for it. Two ways to close it — a timer inside the Rust binary, or a scheduler outside it.
 
 ### Decision
-Add a separate read-only checker (`quant-cli intraday-check`, `app_service::intraday`) with three locked boundaries: (1) never writes to ClickHouse and never invokes `market-refresh`, reading only `portfolio.toml`, the frozen nightly `signal_snapshot` labels and one batched live quote request; (2) checks exactly two things — core holdings against the tranche unlock line (`pnl_anchor_pct − DROP_STEP_PCT`) and trend holdings against take-profit rungs / turn-to-profit / deep-loss, plus standing `SELL`/`REDUCE` labels — and never re-scores; (3) any quote failure, missing symbol, or non-today venue timestamp aborts with an explicit `行情未就绪` and a non-zero exit, because a discipline tool that reports "no trigger" on missing data is worse than no tool. Only *today's* crossings become triggers; facts already true last night are rendered as grouped notes.
+Judgement stays in `quant-cli intraday-check`; timing goes to the OS scheduler (Windows Task Scheduler, Mon–Fri 14:35, `scripts/install-intraday-task.ps1`, wrapper `scripts/intraday-check.ps1`). A read-only gate has no business owning a timer: sleep/wake, timezone, crash restart and missed-run catch-up are already solved outside, and a resident loop would turn the exit code — the only machine-readable fact this tool produces — into yet another log line.
 
-**Tags:** rv2, intraday, discipline, read-only, anti-silent-degradation, l4
+Boundary split: the binary decides *whether a verdict is possible* (calendar, feed freshness); the wrapper decides *whether this run is in the window* (14:20–15:05), so a machine that wakes at 20:00 records "missed window" instead of printing a verdict that can no longer be executed. The wrapper hands the scheduler 0 for clean/not-applicable, 3 for triggered, 2 for unverified — and never merges those three into one non-zero code.
+
+The program also writes its own artifact (`--log-dir`: `<date>.txt`, `latest.txt`, and the wrapper's `run.log`), because letting Windows PowerShell decode the child's UTF-8 stdout files mojibake permanently (see the trap entry).
+
+14:35 rather than 14:30: the round minute is the crowded one and the quote has only just ticked; 14:35 leaves 22 minutes before the 14:57 call auction — enough to act, enough to cool down.
+
+**Tags:** rv2, intraday, scheduling, boundary-split, no-silent-skip
