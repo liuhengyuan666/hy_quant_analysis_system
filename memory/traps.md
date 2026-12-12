@@ -123,3 +123,17 @@ Clamp only the ClickHouse query lower bound to 1970-01-01, while preserving the 
 
 ### Prevention
 Whenever an unbounded read becomes a bounded typed-storage query, audit every caller for sentinels outside the storage type range. Test query bounds separately from semantic window bounds.
+
+## Trap: Degrading an Intraday Quote to 0% Turns a Broken Feed into "No Trigger"
+
+### Context
+The 14:30 checker exists to answer "is anything triggered right now". Its caller is the user's own impatience, not a pipeline that can retry later.
+
+### Root Cause
+Every other consumer in this repo treats a partial or failed quote response as "nothing to say" (empty map, neutral 0%). Reusing that convention here would make an outage indistinguishable from a calm day: the single worst outcome for a discipline tool, because it silently grants permission to trade.
+
+### Solution
+`execution_engine::live_quotes` returns an explicit `missing` list, refuses symbols whose price is 0 (suspended / not opened), normalises the venue timestamp (`20261211161409` and `2026/12/11 16:08:58`) into a real session date, and the caller aborts with exit code 2 and the text "今天的结论是未校验，不是无触发" when the session date is not today.
+
+### Prevention
+When a new tool's job is to *permit* or *forbid* an action, never let its data layer borrow a convention designed for best-effort reporting. Test the failure path (missing symbol, stale session date, suspended price) as a first-class assertion, not as an afterthought.

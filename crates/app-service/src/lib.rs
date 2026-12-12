@@ -39,6 +39,7 @@ pub mod core;
 pub mod dashboard;
 pub mod divergence_ledger;
 pub mod execution_replay;
+pub mod intraday;
 pub mod llm;
 pub mod llm_history;
 pub mod prompts;

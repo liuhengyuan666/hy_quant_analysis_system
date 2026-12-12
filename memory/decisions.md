@@ -1062,3 +1062,15 @@ The longitudinal report-versus-market audit verified point-in-time leakage in hi
 Continue Shadow Production observation while entering an additive Evidence Infrastructure strengthening program. First repair historical as-of correctness and replay window determinism; then extend the existing WorkspaceManager metadata with backward-compatible factual provenance; then add pure path metrics and derived episode projections over existing records. Do not persist synthetic episode IDs, add Evidence Score/Weight, change Signal/State thresholds, wire PortfolioConfig into engines, persist TASK-222 execution records before gates, or allow LLM output to create/modify decisions. Portfolio-aware evidence and conditional LLM explanation remain downstream and explanation-only.
 
 **Tags:** rv1, evidence-infrastructure, historical-provenance, as-of, episode-evaluation, path-metrics, observation
+
+## ADR-116: 14:30 Read-Only Intraday Checker
+
+**Status:** Accepted
+
+### Context
+State-machine jitter (490 switches / 1,759 decision days) currently costs the user nothing in practice because DeRisk never force-sells and the P0 step lock caps adds. The real daily damage happens in a different window: 14:20–14:50, when the user wants to act and invents a reason. Existing `analyze_preclose` is a candidate-scanning pipeline that fetches snapshots, enriches MA5/volume, and is wired into refresh paths; it is too heavy and too side-effectful to run as a mid-session interrupt.
+
+### Decision
+Add a separate read-only checker (`quant-cli intraday-check`, `app_service::intraday`) with three locked boundaries: (1) never writes to ClickHouse and never invokes `market-refresh`, reading only `portfolio.toml`, the frozen nightly `signal_snapshot` labels and one batched live quote request; (2) checks exactly two things — core holdings against the tranche unlock line (`pnl_anchor_pct − DROP_STEP_PCT`) and trend holdings against take-profit rungs / turn-to-profit / deep-loss, plus standing `SELL`/`REDUCE` labels — and never re-scores; (3) any quote failure, missing symbol, or non-today venue timestamp aborts with an explicit `行情未就绪` and a non-zero exit, because a discipline tool that reports "no trigger" on missing data is worse than no tool. Only *today's* crossings become triggers; facts already true last night are rendered as grouped notes.
+
+**Tags:** rv2, intraday, discipline, read-only, anti-silent-degradation, l4

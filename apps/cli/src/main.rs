@@ -245,6 +245,15 @@ enum Command {
         #[arg(long, value_enum, default_value_t = ReportScopeArg::Global)]
         scope: ReportScopeArg,
     },
+    /// 14:30 discipline check: read-only live quote vs the frozen L4 script.
+    ///
+    /// Never refreshes, never writes. Prints one verdict line plus any trigger.
+    /// Exits non-zero when the quote feed is unusable, so a broken feed can
+    /// never be read as "no trigger today".
+    IntradayCheck {
+        #[arg(long, value_enum, default_value_t = ReportScopeArg::Global)]
+        scope: ReportScopeArg,
+    },
     /// Check provider health and data completeness
     DataHealth,
 
@@ -507,6 +516,7 @@ fn main() -> Result<()> {
         // Deep analysis
         Command::StrategyPerspectives { symbol, date, scope, mode, scenario } => commands::research::handle_strategy_perspectives(&context, symbol, date, scope, mode, scenario)?,
         Command::PortfolioDecision { scope } => commands::execution::handle_portfolio_decision(&context, scope.into())?,
+        Command::IntradayCheck { scope } => commands::intraday::handle_intraday_check(&context, scope.into())?,
         Command::DataHealth => commands::diagnostics::handle_data_health(&context)?,
 
         // Evidence & validation
