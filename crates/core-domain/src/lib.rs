@@ -4,7 +4,7 @@ pub mod portfolio;
 pub mod research;
 pub mod state_policy;
 
-pub use portfolio::{AssetType, MappingQuality, PortfolioConfig, Position};
+pub use portfolio::{AssetType, MappingQuality, PortfolioConfig, Position, PositionRole};
 pub use state_policy::{GateProfile, StateLimits, StatePolicy};
 
 use chrono::NaiveDate;

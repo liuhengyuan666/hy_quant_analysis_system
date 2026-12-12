@@ -6176,10 +6176,10 @@ mod tests {
             .join("portfolio.toml");
         let section = portfolio_context_section_from_path(&path);
         assert!(section.contains("组合持仓背景"), "missing section header: {section}");
-        // Layered exposure counts from the real 18-position file (6/5/7).
+        // Layered exposure counts from the real 19-position file (6/5/8).
         assert!(section.contains("EXACT 持仓：6"), "missing EXACT count: {section}");
         assert!(section.contains("PROXY 持仓：5"), "missing PROXY count: {section}");
-        assert!(section.contains("UNMAPPED 持仓：7"), "missing UNMAPPED count: {section}");
+        assert!(section.contains("UNMAPPED 持仓：8"), "missing UNMAPPED count: {section}");
         // Invariant line: proxy_symbol never establishes economic identity.
         assert!(
             section.contains("proxy_symbol 不确立与 fund_code 的底层经济等同"),
@@ -7166,6 +7166,27 @@ impl AppContext {
             })
         };
 
+        // Total weight across enabled positions, expressed as a share of TOTAL
+        // assets (the 2026-12-10 screenshot put 34.33% in the money-market
+        // fund, so equity is 65.67%). `fully_deployed` therefore means "no cash
+        // left", which is NOT the current state — the earlier version read a
+        // 100% equity-normalised sum and wrongly reported zero bullets.
+        let total_weight: f64 = portfolio
+            .as_ref()
+            .map(|cfg| {
+                cfg.positions
+                    .iter()
+                    .filter(|p| p.enabled)
+                    .filter_map(|p| p.weight)
+                    .sum()
+            })
+            .unwrap_or(0.0);
+        let cash_pct = portfolio
+            .as_ref()
+            .and_then(|cfg| cfg.account.as_ref())
+            .map(|a| a.cash_pct());
+        let fully_deployed = total_weight >= 99.5;
+
         let mut candidates: Vec<FocusCandidate> = signals
             .iter()
             .map(|s| {
@@ -7189,10 +7210,32 @@ impl AppContext {
                 None => PositionClass::Empty,
                 Some(p) => PositionClass::from_weight(p.weight),
             };
-            // cost_basis is a fund NAV; mapped prices are index points or ETF
-            // quotes. Never derive P&L from them — leave it unknown so the
-            // guard degrades to a conditional reminder.
-            let pnl_pct: Option<f64> = None;
+            // P&L: `cost_basis` is a fund NAV while mapped prices are index
+            // points / ETF quotes, so they are never comparable and must not be
+            // divided. The app's own `holding_pnl_pct` is used instead — it is
+            // the fund's weighted-average return net of fees (and FX for QDII),
+            // read on `pnl_as_of_date`. It is therefore a point-in-time figure,
+            // not a live one, and the header says so.
+            let pnl_pct: Option<f64> = pos.and_then(|p| p.holding_pnl_pct);
+            // Peak drawdown needs a price series over the holding window, which
+            // requires a verified purchase date. Left unset so the trailing-stop
+            // line reports as conditional rather than firing on a guess.
+            let drawdown_pct: Option<f64> = None;
+            let baseline_verified = pos.map(|p| p.baseline_verified).unwrap_or(false);
+            let tranches_left = if fully_deployed {
+                Some(0)
+            } else {
+                pos.and_then(|p| p.remaining_tranches())
+            };
+            let last_add_days = pos
+                .and_then(|p| p.purchase_date)
+                .map(|d| (date - d).num_days());
+            // A declared lower bound ("built at least 3 months ago") settles
+            // the interval leg without any exact date.
+            let last_add_at_least_days = pos.and_then(|p| p.last_add_at_least_days);
+            // Forward anchor for the drop-step leg. Nothing historical is
+            // reconstructed; the anchor is whatever was captured last time.
+            let pnl_anchor_pct = pos.and_then(|p| p.pnl_anchor_pct);
             rows.push(build_scenario(&ScenarioInput {
                 symbol: &sig.symbol,
                 name: pos
@@ -7205,10 +7248,18 @@ impl AppContext {
                 class,
                 pnl_pct,
                 slots_left: Some(slots),
+                role: pos.and_then(|p| p.role),
+                tranches_left,
+                last_add_days,
+                last_add_at_least_days,
+                pnl_anchor_pct,
+                baseline_verified,
+                drawdown_pct,
             }));
         }
 
         let mut constraints = Vec::new();
+        let mut has_weighted_holdings = false;
         if let Some(cfg) = portfolio.as_ref() {
             let holdings: Vec<WeightedHolding> = cfg
                 .positions
@@ -7222,6 +7273,7 @@ impl AppContext {
                     days_held: p.purchase_date.map(|d| (date - d).num_days()),
                 })
                 .collect();
+            has_weighted_holdings = !holdings.is_empty();
             constraints = check_constraints(&holdings, 20.0, 30.0, 40.0, 7);
         }
 
@@ -7232,11 +7284,116 @@ impl AppContext {
         let exposure = limits.map(|l| l.exposure * 100.0).unwrap_or(100.0);
         let mut out = String::new();
         out.push_str(&format!("## 当日市场状态\n- {} {}：{}，按 T2 现算暴露 {:.0}%（名额 {}）\n", scope, date, state_text, exposure, slots));
+        if let Some(cfg) = portfolio.as_ref() {
+            let enabled = cfg.positions.iter().filter(|p| p.enabled).count();
+            let annotated = cfg
+                .positions
+                .iter()
+                .filter(|p| p.enabled && p.role.is_some())
+                .count();
+            out.push_str(&format!(
+                "- 组合合计权重 {:.2}%{}{}",
+                total_weight,
+                cash_pct
+                    .map(|c| format!("，现金 {:.2}%", c))
+                    .unwrap_or_default(),
+                if fully_deployed {
+                    "：**无可用子弹，任何加仓必须先有卖出**"
+                } else {
+                    "：存在可用额度"
+                },
+            ));
+            out.push_str(&format!("；角色已标注 {}/{} 只\n", annotated, enabled));
+            if let Some(account) = cfg.account.as_ref() {
+                out.push_str(&format!(
+                    "- 账户：总资产 {:.2}，现金 {:.2}（{:.2}%），权益 {:.2}（{:.2}%）截至 {}\n",
+                    account.total_assets,
+                    account.cash,
+                    account.cash_pct(),
+                    account.equity(),
+                    account.equity_pct(),
+                    account.as_of
+                ));
+            }
+            if let Some(ret) = cfg.equity_return_pct() {
+                let losers = cfg
+                    .positions
+                    .iter()
+                    .filter(|p| p.enabled && p.holding_pnl_pct.map(|r| r < 0.0).unwrap_or(false))
+                    .count();
+                out.push_str(&format!(
+                    "- 权益整体收益率 {:.2}%（成本加权）；{}/{} 只浮亏，最深 {:.2}%\n",
+                    ret,
+                    losers,
+                    enabled,
+                    cfg.positions
+                        .iter()
+                        .filter(|p| p.enabled)
+                        .filter_map(|p| p.holding_pnl_pct)
+                        .fold(0.0_f64, |acc, r| acc.min(r))
+                ));
+            }
+        }
         if constraints.is_empty() {
-            out.push_str("- 约束：无冲突（未填权重则不检查占比/费率）\n");
+            if has_weighted_holdings {
+                out.push_str(
+                    "- 约束：无冲突（单只 ≤20% / 主题 ≤30% / 港股合计 ≤40% / 7 天费率锁 均未触发）\n",
+                );
+            } else {
+                out.push_str("- 约束：无冲突（未填权重则不检查占比/费率）\n");
+            }
         } else {
             for line in &constraints {
                 out.push_str(&format!("- 约束：{}\n", line));
+            }
+        }
+
+        // Deep-loss roster, printed independently of the focus list.
+        //
+        // Three funds share one mapped symbol (012805 / 024038 / 026755 all sit
+        // on HSTECH) and `find_pos` returns only the first match, so a
+        // signal-ranked 10-row focus list can silently hide two thirds of a
+        // theme's damage. This roster reads `portfolio.toml` directly, so it
+        // cannot drop a holding no matter how the signals rank.
+        if let Some(cfg) = portfolio.as_ref() {
+            let mut deep: Vec<&core_domain::Position> = cfg
+                .positions
+                .iter()
+                .filter(|p| p.enabled)
+                .filter(|p| {
+                    p.holding_pnl_pct
+                        .map(|r| r <= core_domain::l4::DEEP_LOSS_PCT)
+                        .unwrap_or(false)
+                })
+                .collect();
+            if !deep.is_empty() {
+                deep.sort_by(|a, b| {
+                    a.holding_pnl_pct
+                        .unwrap_or(0.0)
+                        .total_cmp(&b.holding_pnl_pct.unwrap_or(0.0))
+                });
+                let deep_weight: f64 = deep.iter().filter_map(|p| p.weight).sum();
+                out.push_str(&format!(
+                    "\n## 深套清单（≤ {:.0}%，禁止摊薄）合计 {:.2}% 权重 / {} 只\n",
+                    core_domain::l4::DEEP_LOSS_PCT,
+                    deep_weight,
+                    deep.len()
+                ));
+                for p in deep {
+                    let symbol = if p.underlying_symbol.is_empty() {
+                        p.proxy_symbol.as_str()
+                    } else {
+                        p.underlying_symbol.as_str()
+                    };
+                    out.push_str(&format!(
+                        "- {} {} {:.2}%（{}）→ 反弹至 {:.0}% 减 1/3\n",
+                        p.fund_code,
+                        p.fund_name,
+                        p.holding_pnl_pct.unwrap_or(0.0),
+                        if symbol.is_empty() { "无映射" } else { symbol },
+                        core_domain::l4::DEEP_LOSS_TRIM_BOUNCE_PCT
+                    ));
+                }
             }
         }
         out.push_str("\n## 焦点标的\n");
