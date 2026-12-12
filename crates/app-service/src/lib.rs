@@ -2287,9 +2287,19 @@ impl AppContext {
         use_strategy_state: bool,
         state_policy: core_domain::StatePolicy,
         drawdown_limit_pct: Option<f64>,
+        window: Option<(Option<NaiveDate>, Option<NaiveDate>)>,
     ) -> Result<BacktestRunSummary> {
         let instruments = self.instruments_for_scope(scope)?;
-        let signals = market_store::fetch_signal_snapshots_with_scope(&self.storage, scope)?;
+        let all_signals = market_store::fetch_signal_snapshots_with_scope(&self.storage, scope)?;
+        // The measurement window filters *signals only*. Bars stay whole so a
+        // position opened on the first in-window day can still be priced, and so
+        // the engine never sees a truncated price series.
+        let (window_start, window_end) = window.unwrap_or((None, None));
+        let signals = all_signals
+            .into_iter()
+            .filter(|row| window_start.is_none_or(|start| row.date >= start))
+            .filter(|row| window_end.is_none_or(|end| row.date <= end))
+            .collect::<Vec<_>>();
         let mut bars_by_symbol = BTreeMap::new();
         let mut failed_items = Vec::new();
 
@@ -2317,6 +2327,8 @@ impl AppContext {
             use_strategy_state,
             state_policy,
             drawdown_limit_pct,
+            window_start,
+            window_end,
         };
         let strategy_states = if config.use_strategy_state {
             market_store::fetch_strategy_states_for_scope(&self.storage, scope)?
@@ -2371,6 +2383,7 @@ impl AppContext {
                     scope,
                     true,
                     core_domain::StatePolicy::default(),
+                    None,
                     None,
                 )
             })

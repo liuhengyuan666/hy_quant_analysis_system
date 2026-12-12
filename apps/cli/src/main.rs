@@ -367,6 +367,12 @@ enum Command {
         state_policy: core_domain::StatePolicy,
         #[arg(long)]
         max_drawdown: Option<f64>,
+        /// Inclusive start of the measurement window (default: full history).
+        #[arg(long)]
+        from: Option<NaiveDate>,
+        /// Inclusive end of the measurement window (default: latest).
+        #[arg(long)]
+        to: Option<NaiveDate>,
     },
     /// Sync and export in one step
     #[command(hide = true)]
@@ -551,8 +557,8 @@ fn main() -> Result<()> {
         Command::RotationRanking { date, scope } => commands::audit::handle_rotation_ranking(&context, date, scope)?,
         Command::DashboardSnapshot { date, scope } => commands::dashboard::handle_dashboard_snapshot(&context, date, scope)?,
         Command::DashboardDates { scope } => commands::dashboard::handle_dashboard_dates(&context, scope)?,
-        Command::RunBacktest { initial_capital, max_holdings, fee_rate, slippage_rate, scope, use_state_sizing, state_policy, max_drawdown } => {
-            commands::backtest::handle_run_backtest(&context, initial_capital, max_holdings, fee_rate, slippage_rate, scope, use_state_sizing, state_policy, max_drawdown)?
+        Command::RunBacktest { initial_capital, max_holdings, fee_rate, slippage_rate, scope, use_state_sizing, state_policy, max_drawdown, from, to } => {
+            commands::backtest::handle_run_backtest(&context, initial_capital, max_holdings, fee_rate, slippage_rate, scope, use_state_sizing, state_policy, max_drawdown, from, to)?
         }
         Command::SyncAndExport { date, scope, to, run_backtests } => commands::dashboard::handle_sync_and_export(&context, date, scope, to, run_backtests, cli.quiet)?,
 

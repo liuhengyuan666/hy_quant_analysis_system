@@ -21,6 +21,16 @@ pub struct BacktestConfig {
     #[serde(default)]
     pub state_policy: StatePolicy,
     pub drawdown_limit_pct: Option<f64>,
+    /// Inclusive start of the measurement window. `None` = full history.
+    ///
+    /// Recorded in `config_summary` so a published CAGR can be traced back to
+    /// the exact window it was measured on — the 2020–2026 baseline and the
+    /// 2017–2026 full history produce different CAGR/Sharpe on identical code.
+    #[serde(default)]
+    pub window_start: Option<NaiveDate>,
+    /// Inclusive end of the measurement window. `None` = latest available.
+    #[serde(default)]
+    pub window_end: Option<NaiveDate>,
 }
 
 impl Default for BacktestConfig {
@@ -37,6 +47,8 @@ impl Default for BacktestConfig {
             use_strategy_state: false,
             state_policy: StatePolicy::default(),
             drawdown_limit_pct: None,
+            window_start: None,
+            window_end: None,
         }
     }
 }
@@ -180,9 +192,16 @@ fn format_config_summary(config: &BacktestConfig) -> String {
         config.initial_capital, config.max_holdings, config.fee_rate, config.slippage_rate
     );
     if !config.use_strategy_state && config.drawdown_limit_pct.is_none() {
-        return base;
+        let mut summary = base;
+        if let Some(start) = config.window_start {
+            summary.push_str(&format!(", window_start={start}"));
+        }
+        if let Some(end) = config.window_end {
+            summary.push_str(&format!(", window_end={end}"));
+        }
+        return summary;
     }
-    format!(
+    let mut summary = format!(
         "{}, use_strategy_state={}, state_policy={}, drawdown_limit_pct={}",
         base,
         config.use_strategy_state,
@@ -191,7 +210,14 @@ fn format_config_summary(config: &BacktestConfig) -> String {
             .drawdown_limit_pct
             .map(|value| format!("{value:.4}"))
             .unwrap_or_else(|| "none".to_string())
-    )
+    );
+    if let Some(start) = config.window_start {
+        summary.push_str(&format!(", window_start={start}"));
+    }
+    if let Some(end) = config.window_end {
+        summary.push_str(&format!(", window_end={end}"));
+    }
+    summary
 }
 
 /// New entries allowed on this bar.

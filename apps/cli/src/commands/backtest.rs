@@ -12,6 +12,8 @@ pub fn handle_run_backtest(
     use_state_sizing: bool,
     state_policy: core_domain::StatePolicy,
     max_drawdown: Option<f64>,
+    from: Option<chrono::NaiveDate>,
+    to: Option<chrono::NaiveDate>,
 ) -> Result<()> {
     let result = context.run_backtest(
         initial_capital,
@@ -22,6 +24,7 @@ pub fn handle_run_backtest(
         use_state_sizing,
         state_policy,
         max_drawdown,
+        Some((from, to)),
     )?;
     println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(())
