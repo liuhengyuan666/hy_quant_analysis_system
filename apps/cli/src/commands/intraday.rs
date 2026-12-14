@@ -25,12 +25,12 @@ pub fn handle_intraday_check(
         Ok(report) => {
             let rendered = render_intraday_check(&report);
             print!("{rendered}");
-            let verdict = if report.is_clear() { "clean" } else { "triggered" };
-            record(log_dir.as_deref(), scope, verdict, 0, &rendered, Some(&report))?;
-            if report.is_clear() {
+            let (verdict, code) = clean_or_triggered(report.is_clear());
+            record(log_dir.as_deref(), scope, verdict, code, &rendered, Some(&report))?;
+            if code == 0 {
                 Ok(())
             } else {
-                std::process::exit(3);
+                std::process::exit(code);
             }
         }
         Err(error) => {
@@ -49,6 +49,21 @@ pub fn handle_intraday_check(
             record(log_dir.as_deref(), scope, "unverified", 2, &rendered, None)?;
             std::process::exit(2);
         }
+    }
+}
+
+/// The verdict string and the exit code are one fact in two encodings.
+///
+/// They used to be two independent arguments to `record`, and a triggered run
+/// wrote `# result: triggered (exit 0)` in its own header. That header is what
+/// the 14:37 phone relay reads to decide how much to forward, so it dutifully
+/// sent one line and dropped the hit list. Deriving both from the same boolean
+/// is not tidiness — it is the only way they cannot disagree again.
+fn clean_or_triggered(clear: bool) -> (&'static str, i32) {
+    if clear {
+        ("clean", 0)
+    } else {
+        ("triggered", 3)
     }
 }
 
@@ -122,4 +137,40 @@ fn record(
         .unwrap_or("(无输出)");
     std::fs::write(dir.join("latest.txt"), format!("{first_line}\n"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The header's `(exit N)` is not decoration: the 14:37 phone relay parses
+    /// it to choose between "one line" and "the whole hit list". A triggered
+    /// run once recorded `(exit 0)` there, and the relay forwarded a bare
+    /// "13 项触发" with nothing to act on.
+    #[test]
+    fn triggered_artifact_records_exit_3_in_its_header() {
+        let (verdict, code) = clean_or_triggered(false);
+        assert_eq!((verdict, code), ("triggered", 3));
+
+        let dir = std::env::temp_dir().join(format!("intraday-header-{}", std::process::id()));
+        record(
+            Some(dir.as_path()),
+            ReportScope::Global,
+            verdict,
+            code,
+            "结论行\n明细行\n",
+            None,
+        )
+        .expect("record");
+
+        let artifact = std::fs::read_dir(&dir)
+            .expect("dir")
+            .filter_map(|entry| entry.ok())
+            .find(|entry| entry.file_name() != "latest.txt")
+            .expect("dated artifact");
+        let text = std::fs::read_to_string(artifact.path()).expect("read");
+        assert!(text.contains("# result: triggered (exit 3)"), "{text}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
