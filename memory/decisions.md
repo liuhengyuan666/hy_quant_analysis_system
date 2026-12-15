@@ -1127,3 +1127,26 @@ The message is written to `reports/intraday/forward-<date>.txt` in UTF-8 while t
 14:37, not 14:36: two minutes absorbs a slow quote fetch, and it still leaves 20 minutes before the 14:57 call auction.
 
 **Tags:** rv2, intraday, relay, no-stale-artifact, no-model-interpretation, exit-code-contract
+
+## ADR-121: Delivery Uses One-Time Automations; the Relay Renews Itself, a 14:00 Preflight Guards the Delivery Leg
+
+**Status:** Accepted
+
+### Context
+ADR-120 split text from transport. A live pair of runs (2026-12-14/15) showed the transport itself is not punctual: WorkBuddy's `LocalAutomationScheduler` delays **recurring** automations during peak hours (`xn=[8,9,10,14]`): `dispatchAt = nextRunAt + floor(fnv1a("<id>:<nextRunAt>")/2^32 × 20min)` (`Sn=12e5`; non-peak `Cn=3e4`). Observed: 12-14 delay 356,646 ms (dispatched 14:43:18), 12-15 delay 1,111,849 ms (dispatched 14:55:59, finished 14:56:23 — past the useful window). In `app.asar` 5.13.1 the jitter is skipped when `schedule.type === 'once'` (or when `execution.modelId` starts with `custom-local:`, which ours does not). Verified live 2026-12-15 23:37:00: a once automation dispatched at 23:37:02 with `jitterMs=0`, finished 23:37:08, and `conversation-sync/notify/push` fired at 23:37:18.
+
+A one-time automation is consumed by firing, which creates two new questions: who arms the next one, and what happens when that fails silently. Rejected alternatives: a 14:00 start that sleeps 35 minutes inside the program (a resident wait adds sleep/wake and lifetime failure modes while the OS trigger is already exact — 14:35:00 on both live runs), and a direct push channel (needs a token from the user; kept as Plan A).
+
+### Decision
+1. The phone relay is **one one-time automation per trading day at 14:37**, named `盘中校验手机转发 14:37 · <date>`, armed 10 trading days ahead (2026-12-16 … 12-29 at time of writing). The weekly recurring one stays PAUSED as reference only — re-enabling it duplicates pushes.
+2. Each run renews the window silently before its final reply: `scripts/intraday-arm-days.ps1 -Count 10` lists the next trading days (weekday minus `cn_holidays.json`; exits 2 if the table does not cover the year), the agent lists automations, and creates missing ones at 14:37 with the prompt read verbatim from `scripts/intraday-forward-prompt.md` (the repo file is the only source of truth; prompts are never paraphrased day to day). Renewal from an automated run was verified live: a throwaway once automation fired, called `automation_update` list/create, and produced its successor row.
+3. A **14:00 preflight** (`HY-Quant-IntradayPreflight` → `scripts/intraday-preflight.ps1`, installer `scripts/install-intraday-preflight-task.ps1`) runs for seconds, not 35 minutes. It repairs only what is outside the app — starts WorkBuddy if it is down — and reports: binary missing/stale vs sources, calendar not covering the year, today's 14:37 once missing/duplicated, the old recurring still ACTIVE, or one `holiday` line. One ASCII line per run to `reports/intraday/preflight.log`; exit 2 on issues. DB check is read-only (`scripts/intraday-relay-coverage.py`).
+4. Nothing new lives in the binary: 14:35 stays OS-scheduled, 判定在程序、定时在系统 (ADR-117) unchanged.
+
+### Consequences
+- Delivery is punctual to the tick (~2–5 s) instead of 0–20 min late, with no push token.
+- New single point of failure: a broken renewal chain (e.g. app down > 10 days) leaves no armed task and therefore a silent day. The preflight logs `relay-not-armed` but cannot create automations; recovery is manual. After any WorkBuddy update re-read `app.asar` and rerun the once test.
+- If the machine is asleep at 14:37 the once fires on wake (24 h missed window); `intraday-forward.ps1` still checks the artifact header date/time, so the message is never yesterday's.
+- Plan A (script + direct push from Task Scheduler, no WorkBuddy, no LLM) remains the only design that removes both the scheduler and the agent; revisit if a token appears.
+
+**Tags:** rv2, intraday, scheduling, once-automation, jitter, self-renewal, preflight

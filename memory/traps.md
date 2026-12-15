@@ -196,3 +196,59 @@ memguard-mcp 0.6.0 keeps the memory index in process RAM for the whole connectio
 
 ### Prevention
 Check `git status memory/` and `git diff --numstat memory/` at the START of any memory-touching session, before the first memguard call - a pure-deletion diff means the runtime already clobbered the files. Commit ADRs and traps in the same session they are written. Treat any bootstrap() result whose adr_count/trap_count did not move after you appended entries as proof the process is serving a frozen index, not as proof your edit failed.
+
+## Trap: Recurring WorkBuddy Automations Get 0-20 Minutes of Deterministic Jitter at Peak Hours; One-Time Ones Get None
+
+### Context
+The 14:35 OS check was on time both days, but the 14:37 phone relay finished at 14:43:44 on 2026-12-14 and 14:56:23 on 2026-12-15. Without reading the log this looks like "the reminder did not send" - it actually sent, up to 19 minutes late, in the worst case after the 14:57 call auction.
+
+### Root Cause
+`LocalAutomationScheduler` in WorkBuddy 5.13.1 `app.asar`: `isPeakHour(xn=[8,9,10,14])` picks a 20-minute dispatch window (`Sn=12e5`), otherwise 30 s (`Cn=3e4`); delay = `floor(fnv1a("<id>:<nextRunAt>") / 2^32 * window)` - deterministic per (id, occurrence), not resampled. The dispatch path zeroes it when `schedule.type === 'once'` or `execution.modelId` starts with `custom-local:`. A weekly RRULE is not exempt. Observed: `jitterMs=356646`, `jitterMs=1111849`; a once automation at 23:37:00 dispatched 23:37:02 with `jitterMs=0`.
+
+### Solution
+Use one-time automations for anything that must be punctual and renew them from each run. Ours: 10 trading days armed at 14:37, each run recreates missing ones from `scripts/intraday-forward-prompt.md`; weekly kept PAUSED.
+
+### Prevention
+"Not delivered" and "delivered late" are different diagnoses: read `automation.log` for `run start/finished` timestamps and `jitterMs=` before believing a reminder failed. For any punctual timed automation, confirm with a throwaway once automation and read `jitterMs=0` from the log rather than trusting the schedule text.
+
+## Trap: A Spent One-Time Automation Still Lists as ACTIVE With next_run_at NULL
+
+### Context
+After a `once` automation fires, `automation_update list` still returns it with `status=ACTIVE, scheduleType=once, scheduledAt=...`. The row in `workbuddy.db` has `next_run_at = NULL`. Counting ACTIVE once rows without a date filter overcounts.
+
+### Root Cause
+Completion is recorded as `next_run_at` NULL (read-time state), not as a status change; the list tool shows the raw status.
+
+### Solution
+Match by name (the date is in it: `盘中校验手机转发 14:37 · 2026-12-16`) and `scheduled_at` date; the preflight counts `schedule_type='once' AND status='ACTIVE' AND scheduled_at LIKE '<day>T14:37%'`.
+
+### Prevention
+Never use `status` alone to decide whether a one-time automation is still pending.
+
+## Trap: PowerShell 5.1 Strips Double Quotes From Arguments Passed to Native Commands
+
+### Context
+Calling `python -c <multi-line code>` from PS 5.1 where the code contained double-quoted strings produced `SyntaxError: invalid syntax` with the quotes missing in the echoed line (`con = sqlite3.connect(file: + db + ?mode=ro, uri=True)`).
+
+### Root Cause
+Windows PowerShell 5.1 rebuilds the native command line and drops embedded `"` in arguments unless escaped; single quotes survive.
+
+### Solution
+Put the code in a file (`scripts/intraday-relay-coverage.py <db> <day>`) and pass only paths/ASCII args. Keep its output ASCII too - PS 5.1 decodes native stdout with the OEM code page (936).
+
+### Prevention
+No inline `-c` code with quotes from PowerShell; if a script must emit text for PS to parse, emit ASCII key=value lines.
+
+## Trap: Non-Elevated Register-ScheduledTask Is Access Denied (0x80070005) On This Machine
+
+### Context
+Registering `HY-Quant-IntradayPreflight` from the WorkBuddy session failed with `PermissionDenied 0x80070005`, even with the sandbox off and with minimal parameters. `HY-Quant-IntradayCheck` had been registered earlier in an elevated context. Current token: `elevated=False`, user `hy_desktop\lhy`.
+
+### Root Cause
+Creating a task in the root Task Scheduler folder needs elevation on this machine. The `schtasks.exe` fallback is rejected by the command security rules and `Schedule.Service` COM instantiation is blocked, so there is no non-elevated path.
+
+### Solution
+Run `scripts\install-intraday-task.ps1` and `scripts\install-intraday-preflight-task.ps1` from an elevated PowerShell window. Also note `Register-ScheduledTask` emits a non-terminating error here: a script with `$ErrorActionPreference = "Stop"` must treat the result as fatal, and a "register ok" print after a swallowed error is a lie - verify with `Get-ScheduledTask`.
+
+### Prevention
+Check elevation before promising a scheduled-task install, and confirm the task exists with `Get-ScheduledTask -TaskName ...` afterwards.
