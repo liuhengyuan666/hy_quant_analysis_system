@@ -280,3 +280,17 @@ Accept the brief 14:00 push as the launch receipt, or move the 14:00 launch leg 
 
 ### Prevention
 When designing any new automation, decide what its final reply should say on the phone before deciding what it does; a "launch only" task still has a visible last line.
+
+## Trap: ADR Status Line With a Trailing Parenthetical Parses as Proposed and Is Rewritten That Way
+
+### Context
+2026-12-16: after ADR-122 was committed as `**Status:** Accepted (supersedes ADR-121 ...)`, every memguard bootstrap rewrote memory/decisions.md back to `**Status:** Proposed`; reproduced in an isolated temp project by bootstrapping a copy of the HEAD file.
+
+### Root Cause
+memguard-mcp 0.6.0 parses `**Status:** <value>` strictly; an ADR line like `**Status:** Accepted (supersedes ADR-121 ...)` does not match, so the parser falls back to Proposed. bootstrap() then writes the schema-only markdown back, permanently downgrading the ADR. Clearing .memguard caches and restoring git alone does NOT help while the parenthetical remains: the next bootstrap re-parses the same line to Proposed (reproduced in an isolated temp project).
+
+### Solution
+Normalize the status line to exactly `**Status:** Accepted` and move the supersedes note into the ADR Context as prose. Then kill memguard-mcp.exe, git checkout/restore memory/decisions.md if needed, remove .memguard/runtime_state.json and .memguard/search_index.json, and call memguard_runtime_bootstrap; verify latest_adr.status == Accepted and that a repeat bootstrap does not flip it back. Commit the normalized markdown so the next session cannot revert it.
+
+### Prevention
+Never append parentheses or extra prose to an ADR `**Status:**` line; put supersedes/superseded-by notes in Context. After accepting an ADR, call bootstrap and check latest_adr.status; if it reads Proposed after a file edit, inspect the status line for trailing text.
