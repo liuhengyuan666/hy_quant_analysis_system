@@ -217,6 +217,24 @@ pub(crate) fn build_trust_summary(
     let critical_macro = matches!(data_health, Some(dh) if dh.critical_macro_sources > 0);
     let review_macro = matches!(data_health, Some(dh) if dh.review_macro_sources > 0);
 
+    // Provider outage vs data problem: when the primary probe fails for every
+    // symbol but the secondary source reproduced the stored bars, the local
+    // series is fine. Surfacing that as "data unverified" is what made the LLM
+    // disclaim complete data.
+    let fallback_verified = data_health.map(|dh| dh.fallback_verified_symbols).unwrap_or(0);
+    let provider_degraded = data_health
+        .map(|dh| dh.healthy_symbols == 0 && fallback_verified > 0)
+        .unwrap_or(false);
+    if provider_degraded {
+        notes.push(format!(
+            "Data provider: primary (Eastmoney) probe failed for all {} symbol(s); {} verified against the Tencent fallback. This is an infrastructure alarm, not a data-quality alarm - local coverage is {} of {}.",
+            data_health.map(|dh| dh.checked_symbols).unwrap_or(0),
+            fallback_verified,
+            scoped_symbols_on_freshest_market_date,
+            scoped_symbols_expected,
+        ));
+    }
+
     let (level, headline, message) = if critical_macro || pipeline_stale {
         (
             "degraded",
@@ -258,6 +276,8 @@ pub(crate) fn build_trust_summary(
         data_health_generated_at: data_health.map(|dh| dh.generated_at.clone()),
         data_health_review_symbols: data_health.map(|dh| dh.review_symbols),
         data_health_critical_symbols: data_health.map(|dh| dh.critical_symbols),
+        data_health_fallback_verified_symbols: data_health.map(|dh| dh.fallback_verified_symbols),
+        provider_degraded,
         data_health_review_macro_sources: data_health.map(|dh| dh.review_macro_sources),
         data_health_critical_macro_sources: data_health.map(|dh| dh.critical_macro_sources),
         signal_analysis_scope,
@@ -567,12 +587,19 @@ pub(crate) fn classify_health(
         "critical".to_string()
     } else if !has_recent_data {
         "critical".to_string()
-    } else if !primary_provider_ok && fallback_provider_ok != Some(true) {
+    } else if gap_count > 0 || suspicious_jump_count > 0 {
         "review".to_string()
-    } else if !primary_provider_ok || gap_count > 0 || suspicious_jump_count > 0 {
-        "review".to_string()
-    } else {
+    } else if primary_provider_ok {
         "healthy".to_string()
+    } else if fallback_provider_ok == Some(true) {
+        // Primary provider down, but the secondary one reproduced the same bars.
+        // That is an infrastructure alarm (provider outage), NOT a data alarm:
+        // the local series is complete and independently verified. Collapsing
+        // this into "review" made every symbol look unverified and the LLM
+        // repeat "0 healthy / 31 pending" on complete data.
+        "fallback_verified".to_string()
+    } else {
+        "review".to_string()
     }
 }
 
@@ -587,4 +614,69 @@ pub(crate) fn summarize_latest_dates(
             dashboard_latest_date: item.diagnostics.dashboard_latest_date.clone(),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::classify_health;
+    use chrono::NaiveDate;
+
+    fn today() -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 12, 8).unwrap()
+    }
+
+    #[test]
+    fn both_providers_agree_is_healthy() {
+        assert_eq!(
+            classify_health(500, Some(today()), today(), true, Some(true), 0, 0),
+            "healthy"
+        );
+    }
+
+    #[test]
+    fn primary_down_but_fallback_agrees_is_fallback_verified() {
+        // This is the 2026-12-08 state: Eastmoney unreachable, Tencent reprobed
+        // 31/31. Data is complete, so it must not read as "pending review".
+        assert_eq!(
+            classify_health(500, Some(today()), today(), false, Some(true), 0, 0),
+            "fallback_verified"
+        );
+    }
+
+    #[test]
+    fn primary_down_and_no_fallback_is_review() {
+        assert_eq!(
+            classify_health(500, Some(today()), today(), false, Some(false), 0, 0),
+            "review"
+        );
+        assert_eq!(
+            classify_health(500, Some(today()), today(), false, None, 0, 0),
+            "review"
+        );
+    }
+
+    #[test]
+    fn gaps_override_provider_success() {
+        assert_eq!(
+            classify_health(500, Some(today()), today(), true, Some(true), 2, 0),
+            "review"
+        );
+        assert_eq!(
+            classify_health(500, Some(today()), today(), false, Some(true), 0, 3),
+            "review"
+        );
+    }
+
+    #[test]
+    fn empty_or_stale_series_is_critical() {
+        assert_eq!(
+            classify_health(0, None, today(), true, Some(true), 0, 0),
+            "critical"
+        );
+        let stale = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
+        assert_eq!(
+            classify_health(500, Some(stale), today(), true, Some(true), 0, 0),
+            "critical"
+        );
+    }
 }

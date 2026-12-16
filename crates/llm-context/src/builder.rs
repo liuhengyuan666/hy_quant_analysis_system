@@ -57,6 +57,19 @@ impl ContextBuilder {
     }
 
     fn build_breadth_context(snapshot: &DashboardSnapshot) -> BreadthContext {
+        // Narrative descriptors only. These thresholds do NOT drive exposure:
+        // `backtest-engine` has zero breadth/environment references and
+        // `StatePolicy` has no breadth input (verified 2026-12-12, see
+        // docs/bgcm-integration-plan.md §1.2/§2.3, where a monotone breadth gate
+        // on CN was indistinguishable from noise and `breadth < 25` was the
+        // *best* forward-20d bucket). So `BreadthCondition` must be read as
+        // "how broad is participation today", never as "reduce/exit".
+        // Do not add a position instruction here.
+        const COLLAPSE_PCT: f64 = 30.0;
+        const COLLAPSE_DELTA: f64 = -10.0;
+        const WEAK_PCT: f64 = 50.0;
+        const WEAK_DELTA: f64 = -5.0;
+
         let breadth_pct = snapshot
             .environment
             .as_ref()
@@ -69,9 +82,9 @@ impl ContextBuilder {
             .and_then(|e| e.breadth_5d_delta)
             .unwrap_or(0.0);
 
-        let condition = if breadth_pct < 30.0 && breadth_delta < -10.0 {
+        let condition = if breadth_pct < COLLAPSE_PCT && breadth_delta < COLLAPSE_DELTA {
             BreadthCondition::Collapsed
-        } else if breadth_pct < 50.0 || breadth_delta < -5.0 {
+        } else if breadth_pct < WEAK_PCT || breadth_delta < WEAK_DELTA {
             BreadthCondition::Weakening
         } else {
             BreadthCondition::Strong
@@ -167,7 +180,9 @@ impl ContextBuilder {
     }
 
     fn build_regime_context(snapshot: &DashboardSnapshot) -> RegimeContext {
-        // Confidence decays with staleness: fresh data = high confidence
+        // Confidence decays with staleness of the regime row itself. The macro
+        // input date is tracked separately: FRED publishes with a 1-4 day lag,
+        // which says nothing about whether the label is current.
         let freshness = (1.0 - snapshot.regime_stale_days as f64 / 10.0).clamp(0.0, 1.0);
         let trend_confidence = snapshot.trend_score / 100.0;
         let confidence = (trend_confidence * freshness).clamp(0.2, 1.0);
@@ -175,7 +190,7 @@ impl ContextBuilder {
         RegimeContext {
             current: snapshot.regime_label.clone(),
             confidence,
-            macro_stale_days: snapshot.regime_stale_days.max(0) as i32,
+            macro_stale_days: snapshot.macro_stale_days.max(0) as i32,
         }
     }
 

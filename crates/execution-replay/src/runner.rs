@@ -189,7 +189,7 @@ impl ReplayOutcomeResolver for MockOutcomeResolver {
     fn resolve(&self, event: &ExecutionEvent, _as_of: NaiveDate) -> anyhow::Result<ExecutionOutcome> {
         let state_label = format!("{:?}", event.decision.state);
         let (t20, mfe, mae) = match state_label.as_str() {
-            "BuyNow" => (0.05, 0.08, -0.02),
+            "Increase" | "BuyNow" => (0.05, 0.08, -0.02),
             "Reduce" => (-0.03, 0.02, -0.06),
             _ => (0.0, 0.01, -0.01),
         };
@@ -403,7 +403,7 @@ mod tests {
             scope: "cn".into(),
             market_regime: "Bullish".into(),
             pattern_type: "Test".into(),
-            expected_decision: "BuyNow".into(),
+            expected_decision: "Increase".into(),
             reason: "test".into(),
             validated_by: "Manual".into(),
             notes: "test".into(),
@@ -413,7 +413,7 @@ mod tests {
         let result = runner.run_case(&case, |_| Ok(make_event(ExecutionState::Increase))).unwrap();
 
         assert!(result.decision_match);
-        assert_eq!(result.actual_decision, "BuyNow");
+        assert_eq!(result.actual_decision, "Increase");
     }
 
     #[test]
@@ -435,7 +435,7 @@ mod tests {
                     scope: "cn".into(),
                     market_regime: "Bullish".into(),
                     pattern_type: "Test".into(),
-                    expected_decision: "BuyNow".into(),
+                    expected_decision: "Increase".into(),
                     reason: "test".into(),
                     validated_by: "Manual".into(),
                     notes: "test".into(),
@@ -447,7 +447,7 @@ mod tests {
                     scope: "cn".into(),
                     market_regime: "Bullish".into(),
                     pattern_type: "Test".into(),
-                    expected_decision: "Wait".into(),
+                    expected_decision: "Maintain".into(),
                     reason: "test".into(),
                     validated_by: "Manual".into(),
                     notes: "test".into(),
@@ -482,7 +482,7 @@ mod tests {
                     scope: "cn".into(),
                     market_regime: "Bullish".into(),
                     pattern_type: "Test".into(),
-                    expected_decision: "BuyNow".into(),
+                    expected_decision: "Increase".into(),
                     reason: "test".into(),
                     validated_by: "Manual".into(),
                     notes: "test".into(),

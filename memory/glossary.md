@@ -28,3 +28,4 @@
 - **data_health**：数据健康检查结果，包含 provider 可达性、缺口、异常波动、turnover 缺失等。TrustSummary 中为 `Option` 类型。
 - **regime_basis_scope**：信号/回测使用的 regime 来源 scope，用于 provenance 追踪。
 - **analysis_scope**：信号/回测的分析 scope（GLOBAL/CN/HK），用于 provenance 追踪。
+- **ADR 编号预定**：ADR-116 / ADR-117 在 2026-12-05 的规划笔记里已被预定给「姿态与仓位解耦」「宏观本土化」，避免同号不同义。此备注原先写在 `decisions.md` 中 ADR-118 标题下、`**Status:**` 与 `### Context` 之间的自由段落；memguard 写回只序列化 schema 内字段，该段落会被静默丢弃，故移到本文件长期保存（memguard 只管理 context/decisions/traps/decisions_archive 四个文件，不碰 glossary.md）。

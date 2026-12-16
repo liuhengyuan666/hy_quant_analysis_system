@@ -23,7 +23,7 @@ use report_engine::{
 use report_renderer::DashboardInsightComposer;
 use serde::Serialize;
 use signal_engine::build_signal_snapshots;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -39,6 +39,7 @@ pub mod core;
 pub mod dashboard;
 pub mod divergence_ledger;
 pub mod execution_replay;
+pub mod intraday;
 pub mod llm;
 pub mod llm_history;
 pub mod prompts;
@@ -228,8 +229,28 @@ pub struct MacroSummary {
     pub regime_rows: usize,
     pub environment_rows: usize,
     pub strategy_state_rows: usize,
+    /// Regime rows left untouched because a verdict for that `(market, date)`
+    /// was already persisted. A routine refresh freezes published history.
+    #[serde(default)]
+    pub frozen_regime_rows: usize,
+    /// Verdicts that actually changed during an explicit `--recompute-history`.
+    /// Empty on a normal run.
+    #[serde(default)]
+    pub revisions: Vec<StrategyRevision>,
+    /// Dates withheld because the `daily_bar` panel was short. Nothing is
+    /// written for these dates: a frozen verdict from a partial panel would
+    /// never be repaired, since writes are append-only.
+    #[serde(default)]
+    pub skipped_incomplete_dates: Vec<String>,
     pub failed_items: Vec<String>,
 }
+
+/// A published verdict that an explicit history recompute has overwritten.
+///
+/// Defined in `core-domain` because the report layer must render it too: the
+/// CLI showing a revision is not enough if the file the user actually reads
+/// stays silent.
+pub use core_domain::StrategyRevision;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RotationSummary {
@@ -391,6 +412,22 @@ pub struct RefreshPipelineSummary {
     pub stages: Vec<RefreshStageExecution>,
     pub pipeline_diagnostics_by_scope: Vec<ScopedPipelineDiagnostics>,
     pub alerts: RefreshPipelineAlerts,
+}
+
+impl RefreshPipelineSummary {
+    /// Verdicts that a `--recompute-history` run overwrote, if any.
+    ///
+    /// Surfaced separately from `alerts` because this is not a data-quality
+    /// problem: it is an authorised rewrite of a published conclusion, and the
+    /// operator has to see it to keep their own decision log honest.
+    pub fn macro_revisions(&self) -> Option<&[StrategyRevision]> {
+        self.stages.iter().find_map(|stage| match stage.summary.as_ref() {
+            Some(RefreshStageSummary::Macro(macro_summary)) if !macro_summary.revisions.is_empty() => {
+                Some(macro_summary.revisions.as_slice())
+            }
+            _ => None,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1133,6 +1170,30 @@ impl AppContext {
         start_stage: Option<&str>,
         progress_callback: Option<Box<dyn Fn(&str) + Send>>,
     ) -> Result<RefreshPipelineSummary> {
+        self.refresh_pipeline_with_options(
+            to,
+            diagnostics_scope,
+            run_backtests,
+            false,
+            cancel_flag,
+            start_stage,
+            progress_callback,
+        )
+    }
+
+    /// `recompute_history` is the only path allowed to replace an already
+    /// published regime / environment / strategy verdict. Routine refreshes pass
+    /// `false` so yesterday's conclusion cannot change under the user's feet.
+    pub fn refresh_pipeline_with_options(
+        &self,
+        to: NaiveDate,
+        diagnostics_scope: ReportScope,
+        run_backtests: bool,
+        recompute_history: bool,
+        cancel_flag: Option<&AtomicBool>,
+        start_stage: Option<&str>,
+        progress_callback: Option<Box<dyn Fn(&str) + Send>>,
+    ) -> Result<RefreshPipelineSummary> {
         let notify = |msg: &str| {
             if let Some(ref cb) = progress_callback {
                 cb(msg);
@@ -1294,7 +1355,7 @@ impl AppContext {
         run_refresh_stage!(
             "macro",
             RefreshStageSummary::Macro,
-            self.compute_macro_regime(macro_from, macro_to, cb)
+            self.compute_macro_regime(macro_from, macro_to, recompute_history, cb)
         );
         notify("[4/7] Starting rotation...");
         run_refresh_stage!(
@@ -1613,7 +1674,16 @@ impl AppContext {
                 rows.push(EnvironmentSnapshot {
                     date,
                     scope: scope_label(scope).to_string(),
-                    regime_as_of_date: regime.macro_as_of_date,
+                    // The environment row is built from the SAME-day regime row
+                    // (`regime_by_key.get(scope, date)`), so the regime reference
+                    // is `regime.date`, never its macro input date. Until
+                    // 2026-12-09 this field recorded `regime.macro_as_of_date`,
+                    // which made a 12-08 environment row claim "Regime As Of:
+                    // 2026-12-04" and read as if the whole regime layer were stale.
+                    // Stress DOES depend on macro (VIX -> regime.risk_score), so
+                    // `stress_as_of_date` keeps the macro cutoff -- that one is a
+                    // genuine upstream publication lag, not a mis-mapped date.
+                    regime_as_of_date: regime.date,
                     breadth_as_of_date: date,
                     stress_as_of_date: regime.macro_as_of_date,
                     breadth_eligible_count: metrics.current.eligible_count,
@@ -1696,6 +1766,7 @@ impl AppContext {
         &self,
         from: NaiveDate,
         to: NaiveDate,
+        recompute_history: bool,
         progress_callback: Option<&dyn Fn(&str)>,
     ) -> Result<MacroSummary> {
         let notify = |msg: &str| {
@@ -1788,13 +1859,57 @@ impl AppContext {
             .into_iter()
             .filter(|row| row.date >= from && row.date <= to)
             .collect::<Vec<_>>();
+        // Freeze published history. `from` reaches back REFRESH_MACRO_LOOKBACK_DAYS
+        // (550), so an unconditional rewrite silently re-decides ~1.5 years of
+        // verdicts on every refresh; on 2026-12-11 that is exactly how 12-10 CN
+        // went from NO_TRADE 25% to CONFIRM_ADD 85%. Only an explicit
+        // `--recompute-history` may replace a persisted day.
+        let existing_states = if recompute_history {
+            market_store::fetch_latest_strategy_state_map(&self.storage, from, to)
+                .unwrap_or_default()
+        } else {
+            Default::default()
+        };
+        let (regime_rows, frozen_regime_rows) = if recompute_history {
+            (regime_rows, 0usize)
+        } else {
+            let existing = market_store::fetch_persisted_regime_keys(&self.storage, from, to)?;
+            let total = regime_rows.len();
+            let kept = regime_rows
+                .into_iter()
+                .filter(|row| !existing.contains(&(row.market.clone(), row.date)))
+                .collect::<Vec<_>>();
+            let frozen = total - kept.len();
+            (kept, frozen)
+        };
+        // A persisted day is never rewritten (append-only), so a day computed
+        // from a partial bar panel becomes a permanent wrong verdict — exactly
+        // what happened to 12-10 (breadth panel short, NO_TRADE 25%). Gate the
+        // write on panel completeness instead of trying to repair it later.
+        let cn_anchor_dates = cn_anchor.iter().map(|bar| bar.date).collect::<BTreeSet<_>>();
+        let hk_anchor_dates = hk_anchor.iter().map(|bar| bar.date).collect::<BTreeSet<_>>();
+        let (regime_rows, skipped_incomplete_dates, panel_warnings) = self
+            .drop_rows_with_incomplete_bar_panel(
+                regime_rows,
+                from,
+                to,
+                &cn_anchor_dates,
+                &hk_anchor_dates,
+            )?;
+        for warning in &panel_warnings {
+            failed_items.push(format!(
+                "daily_bar panel short (written anyway): {warning}"
+            ));
+        }
         if let Err(error) = market_store::insert_market_regimes(&self.storage, &regime_rows) {
             failed_items.push(format!("market_regime: {}", format_error_chain(&error)));
         }
         let environment_rows = self.build_environment_snapshots(from, to, &regime_rows)?;
-        if let Err(error) =
-            market_store::insert_environment_snapshots(&self.storage, &environment_rows)
-        {
+        if let Err(error) = market_store::insert_environment_snapshots(
+            &self.storage,
+            &environment_rows,
+            recompute_history,
+        ) {
             failed_items.push(format!(
                 "environment_snapshot: {}",
                 format_error_chain(&error)
@@ -1812,6 +1927,7 @@ impl AppContext {
                     .map(|environment| build_strategy_state(regime, environment))
             })
             .collect::<Vec<_>>();
+        let revisions = detect_strategy_revisions(&existing_states, &strategy_state_rows);
         if let Err(error) =
             market_store::insert_strategy_states(&self.storage, &strategy_state_rows)
         {
@@ -1825,8 +1941,157 @@ impl AppContext {
             regime_rows: regime_rows.len(),
             environment_rows: environment_rows.len(),
             strategy_state_rows: strategy_state_rows.len(),
+            frozen_regime_rows,
+            revisions,
+            skipped_incomplete_dates,
             failed_items,
         })
+    }
+
+    /// Revisions that touch the reporting window (60 days back from the report).
+    ///
+    /// A scoped report only carries its own scope's revisions; a `Global` report
+    /// carries all of them. The notice is meant to be actionable, not a changelog.
+    fn strategy_revisions_on_or_before(
+        &self,
+        scope: ReportScope,
+        report_date: &str,
+    ) -> Vec<StrategyRevision> {
+        let Ok(date) = NaiveDate::parse_from_str(report_date, "%Y-%m-%d") else {
+            return Vec::new();
+        };
+        let from = date - Duration::days(60);
+        let scope_name = scope_label(scope);
+        // Never swallow this: a silently empty list would render a report that
+        // looks clean while a published verdict had in fact been rewritten.
+        let revisions = match market_store::fetch_revised_strategy_days(&self.storage, from, date) {
+            Ok(revisions) => revisions,
+            Err(error) => {
+                eprintln!(
+                    "[warn] strategy revision lookup failed; report will omit the revision notice: {}",
+                    format_error_chain(&error)
+                );
+                return Vec::new();
+            }
+        };
+        revisions
+            .into_iter()
+            .filter(|revision| revision.date <= date)
+            .filter(|revision| {
+                matches!(scope, ReportScope::Global) || revision.scope == scope_name
+            })
+            .collect()
+    }
+
+    /// Withhold verdicts whose date has a catastrophically short bar panel.
+    ///
+    /// Panels are counted **per market**. A whole-universe count collapses to a
+    /// single symbol on Hong Kong-only sessions (A-share holiday), which looks
+    /// exactly like a mid-session capture; counting per market removes that
+    /// false positive while still catching the real failure (12-10: 3 of 31).
+    ///
+    /// Returns the surviving rows, a block report (`market date (actual/ref)`)
+    /// and a warn report for the ambiguous band.
+    fn drop_rows_with_incomplete_bar_panel(
+        &self,
+        rows: Vec<core_domain::MarketRegimeSnapshot>,
+        from: NaiveDate,
+        to: NaiveDate,
+        cn_anchor_dates: &BTreeSet<NaiveDate>,
+        hk_anchor_dates: &BTreeSet<NaiveDate>,
+    ) -> Result<(
+        Vec<core_domain::MarketRegimeSnapshot>,
+        Vec<String>,
+        Vec<String>,
+    )> {
+        if rows.is_empty() {
+            return Ok((rows, Vec::new(), Vec::new()));
+        }
+        let instruments = load_universe(&self.storage.universe_abspath()?)?;
+        let tracked = |market: core_domain::Market| {
+            instruments
+                .iter()
+                .filter(|instrument| {
+                    instrument.enabled
+                        && matches!(
+                            instrument.instrument_type,
+                            core_domain::InstrumentType::Index | core_domain::InstrumentType::Etf
+                        )
+                        && instrument.market == market
+                })
+                .map(|instrument| instrument.symbol.clone())
+                .collect::<Vec<_>>()
+        };
+        let cn_symbols = tracked(core_domain::Market::Cn);
+        let hk_symbols = tracked(core_domain::Market::Hk);
+        // A failed count query must abort the gate, not silently disable it:
+        // proceeding with empty maps would write every date ungated, which is
+        // exactly the failure this gate exists to prevent.
+        let lookback_from = from - Duration::days(90);
+        let cn_counts = market_store::fetch_distinct_symbol_counts_for_symbols_in_range(
+            &self.storage,
+            "daily_bar",
+            "symbol",
+            &cn_symbols,
+            lookback_from,
+            to,
+        )
+        .context("failed to read CN daily_bar panel sizes for the macro write gate")?;
+        let hk_counts = market_store::fetch_distinct_symbol_counts_for_symbols_in_range(
+            &self.storage,
+            "daily_bar",
+            "symbol",
+            &hk_symbols,
+            lookback_from,
+            to,
+        )
+        .context("failed to read HK daily_bar panel sizes for the macro write gate")?;
+
+        let rows_for = |market: &str| -> BTreeSet<NaiveDate> {
+            rows.iter()
+                .filter(|row| row.market == market)
+                .map(|row| row.date)
+                .collect()
+        };
+        // A GLOBAL row averages whichever anchors traded that day, so it is only
+        // as trustworthy as those anchors' panels.
+        let global_rows = rows_for("GLOBAL");
+        let global_cn_dates = global_rows
+            .intersection(cn_anchor_dates)
+            .copied()
+            .collect::<BTreeSet<_>>();
+        let global_hk_dates = global_rows
+            .intersection(hk_anchor_dates)
+            .copied()
+            .collect::<BTreeSet<_>>();
+
+        let mut blocked = BTreeSet::new();
+        let mut block_report = Vec::new();
+        let mut warn_report = Vec::new();
+        for (label, dates, counts) in [
+            ("CN", rows_for("CN"), &cn_counts),
+            ("GLOBAL", global_cn_dates, &cn_counts),
+            ("HK", rows_for("HK"), &hk_counts),
+            ("GLOBAL", global_hk_dates, &hk_counts),
+        ] {
+            for (date, verdict) in classify_bar_panel(counts, &dates) {
+                match verdict {
+                    PanelVerdict::Block { actual, reference } => {
+                        blocked.insert(date);
+                        block_report.push(format!("{label} {date} ({actual}/{reference} 行)"));
+                    }
+                    PanelVerdict::Warn { actual, reference } => {
+                        warn_report.push(format!("{label} {date} ({actual}/{reference} 行)"));
+                    }
+                    PanelVerdict::Ok => {}
+                }
+            }
+        }
+        let kept = rows
+            .into_iter()
+            .filter(|row| !blocked.contains(&row.date))
+            .collect::<Vec<_>>();
+        Ok((kept, block_report, warn_report))
     }
 
     pub fn compute_rotation(
@@ -2021,10 +2286,21 @@ impl AppContext {
         slippage_rate: f64,
         scope: ReportScope,
         use_strategy_state: bool,
+        state_policy: core_domain::StatePolicy,
         drawdown_limit_pct: Option<f64>,
+        window: Option<(Option<NaiveDate>, Option<NaiveDate>)>,
     ) -> Result<BacktestRunSummary> {
         let instruments = self.instruments_for_scope(scope)?;
-        let signals = market_store::fetch_signal_snapshots_with_scope(&self.storage, scope)?;
+        let all_signals = market_store::fetch_signal_snapshots_with_scope(&self.storage, scope)?;
+        // The measurement window filters *signals only*. Bars stay whole so a
+        // position opened on the first in-window day can still be priced, and so
+        // the engine never sees a truncated price series.
+        let (window_start, window_end) = window.unwrap_or((None, None));
+        let signals = all_signals
+            .into_iter()
+            .filter(|row| window_start.is_none_or(|start| row.date >= start))
+            .filter(|row| window_end.is_none_or(|end| row.date <= end))
+            .collect::<Vec<_>>();
         let mut bars_by_symbol = BTreeMap::new();
         let mut failed_items = Vec::new();
 
@@ -2050,7 +2326,10 @@ impl AppContext {
             signal_scope: scope.to_string(),
             regime_basis_scope: scope.to_string(),
             use_strategy_state,
+            state_policy,
             drawdown_limit_pct,
+            window_start,
+            window_end,
         };
         let strategy_states = if config.use_strategy_state {
             market_store::fetch_strategy_states_for_scope(&self.storage, scope)?
@@ -2087,10 +2366,28 @@ impl AppContext {
         })
     }
 
+    /// Refresh the standard backtests used by the dashboard.
+    ///
+    /// Runs **with** the shared execution policy enabled (default T2 weak gate)
+    /// so the dashboard measures the same strategy the daily advice follows.
+    /// Before G3 this was hardcoded to `use_strategy_state=false`, which is why
+    /// the published CAGR/Sharpe described an ungated strategy nobody traded.
     pub fn refresh_backtests_for_standard_scopes(&self) -> Result<Vec<BacktestRunSummary>> {
         [ReportScope::Global, ReportScope::Cn, ReportScope::Hk]
             .into_iter()
-            .map(|scope| self.run_backtest(1_000_000.0, 3, 0.001, 0.0005, scope, false, None))
+            .map(|scope| {
+                self.run_backtest(
+                    1_000_000.0,
+                    core_domain::DEFAULT_MAX_HOLDINGS,
+                    0.001,
+                    0.0005,
+                    scope,
+                    true,
+                    core_domain::StatePolicy::live(),
+                    None,
+                    None,
+                )
+            })
             .collect()
     }
 
@@ -2134,6 +2431,10 @@ impl AppContext {
                 &self.calendar,
                 &self.storage,
             ));
+            snapshot.strategy_revisions = self.strategy_revisions_on_or_before(
+                scope,
+                &snapshot.report_date,
+            );
             snapshot
         }))
     }
@@ -2182,6 +2483,10 @@ impl AppContext {
                 &self.calendar,
                 &self.storage,
             ));
+            snapshot.strategy_revisions = self.strategy_revisions_on_or_before(
+                scope,
+                &snapshot.report_date,
+            );
             snapshot
         });
 
@@ -2592,6 +2897,56 @@ impl AppContext {
         if scoped_instruments.is_empty() {
             return Ok(Vec::new());
         }
+        // Batched completeness inputs: 6 grouped queries instead of
+        // ~5 queries per date. The per-date loop used to fire ~11k
+        // short-lived HTTP connections across full history and
+        // exhausted Windows ephemeral ports (os error 10048/10055).
+        // groupUniqArray returns the distinct symbol set per date; we
+        // intersect locally with the per-date trading set, which is
+        // exactly what the old per-date count(DISTINCT ... IN symbols)
+        // queries computed. NOTE: the old signal-stage count had NO
+        // symbol restriction (analysis_scope filter only), so it keeps
+        // using the raw set size — that looseness is preserved verbatim
+        // here; this commit must not change completeness semantics.
+        let signal_sets = market_store::fetch_date_symbol_sets(
+            &self.storage,
+            "signal_snapshot",
+            Some(("analysis_scope", scope_label(scope))),
+            &available_dates,
+        )?;
+        let rotation_sets = market_store::fetch_date_symbol_sets(
+            &self.storage,
+            "rotation_rank",
+            None,
+            &available_dates,
+        )?;
+        let daily_bar_sets = market_store::fetch_date_symbol_sets(
+            &self.storage,
+            "daily_bar",
+            None,
+            &available_dates,
+        )?;
+        let regime_dates = market_store::fetch_existing_dates_with_filter(
+            &self.storage,
+            "market_regime",
+            "market",
+            scope_label(scope),
+            &available_dates,
+        )?;
+        let environment_dates = market_store::fetch_existing_dates_with_filter(
+            &self.storage,
+            "environment_snapshot",
+            "scope",
+            scope_label(scope),
+            &available_dates,
+        )?;
+        let state_dates = market_store::fetch_existing_dates_with_filter(
+            &self.storage,
+            "strategy_state",
+            "scope",
+            scope_label(scope),
+            &available_dates,
+        )?;
         let mut scoped_dates = Vec::new();
         for date in available_dates {
             let trading_symbols: Vec<String> = scoped_instruments
@@ -2603,41 +2958,20 @@ impl AppContext {
             if expected_count == 0 {
                 continue;
             }
-            let signal_count = market_store::fetch_distinct_entity_count_for_date_with_filter(
-                &self.storage,
-                "signal_snapshot",
-                "symbol",
-                "analysis_scope",
-                scope_label(scope),
-                date,
-            )?;
-            let rotation_count = if trading_symbols.is_empty() {
-                0
-            } else {
-                market_store::fetch_distinct_entity_count_for_date_in_symbols(
-                    &self.storage,
-                    "rotation_rank",
-                    "symbol",
-                    &trading_symbols,
-                    date,
-                )?
-            };
-            let has_regime =
-                market_store::fetch_latest_market_regime_on_or_before(&self.storage, date, scope)?
-                    .is_some();
-            let has_environment =
-                market_store::fetch_latest_environment_on_or_before(&self.storage, date, scope)?
-                    .is_some();
-            let has_strategy_state =
-                market_store::fetch_latest_strategy_state_on_or_before(&self.storage, date, scope)?
-                    .is_some();
-            let daily_bar_count = market_store::fetch_distinct_entity_count_for_date_in_symbols(
-                &self.storage,
-                "daily_bar",
-                "symbol",
-                &trading_symbols,
-                date,
-            )?;
+            let trading_set: std::collections::HashSet<&str> =
+                trading_symbols.iter().map(|s| s.as_str()).collect();
+            let scoped_symbol_count =
+                |sets: &std::collections::HashMap<chrono::NaiveDate, std::collections::HashSet<String>>| {
+                    sets.get(&date)
+                        .map(|syms| syms.iter().filter(|s| trading_set.contains(s.as_str())).count())
+                        .unwrap_or(0)
+                };
+            let signal_count = signal_sets.get(&date).map(|syms| syms.len()).unwrap_or(0);
+            let rotation_count = scoped_symbol_count(&rotation_sets);
+            let daily_bar_count = scoped_symbol_count(&daily_bar_sets);
+            let has_regime = regime_dates.contains(&date);
+            let has_environment = environment_dates.contains(&date);
+            let has_strategy_state = state_dates.contains(&date);
             if signal_count >= expected_count
                 && rotation_count >= expected_count
                 && daily_bar_count >= expected_count
@@ -2904,6 +3238,10 @@ impl AppContext {
             .iter()
             .filter(|row| row.status == "healthy")
             .count();
+        let fallback_verified_symbols = summaries
+            .iter()
+            .filter(|row| row.status == "fallback_verified")
+            .count();
         let review_symbols = summaries
             .iter()
             .filter(|row| row.status == "review")
@@ -2969,6 +3307,7 @@ impl AppContext {
             latest_gate_freshest_market_date_complete,
             checked_symbols: summaries.len(),
             healthy_symbols,
+            fallback_verified_symbols,
             review_symbols,
             critical_symbols,
             healthy_macro_sources,
@@ -4727,6 +5066,7 @@ impl AppContext {
         action: &str,
         scope: ReportScope,
         adversarial_override: Option<core_domain::InjectLevel>,
+        thinking_override: Option<bool>,
     ) -> anyhow::Result<serde_json::Value> {
         // 1. Build snapshot context
         let snapshot = self.dashboard_snapshot_with_scope(None, scope)?;
@@ -4763,6 +5103,10 @@ impl AppContext {
             temperature: resolved_cfg.temperature,
             seed: resolved_cfg.seed,
             max_tokens: resolved_cfg.max_tokens,
+            // The adversarial lens runs once a day and benefits from thinking;
+            // every other persona stays fast (temperature actually applies).
+            thinking: thinking_override
+                .or_else(|| (action == "market_adversarial_lens").then_some(true)),
         };
         let api_key: Option<String> = if let Some(ref key) = resolved_cfg.api_key {
             if !key.is_empty() {
@@ -5230,12 +5574,13 @@ impl AppContext {
             "DEGRADED"
         };
         format!(
-            "\n## 数据完整性（Integrity）\n\n- 状态：{}\n- 最新市场日期：{:?}（标的覆盖 {}/{}）\n- 健康标的 {}，待复核 {}，异常 {}\n",
+            "\n## 数据完整性（Integrity）\n\n- 状态：{}\n- 最新市场日期：{:?}（标的覆盖 {}/{}）\n- 健康标的 {}（双源一致），备用源已验证 {}（主源探测失败但备用源复现一致，属基建告警非数据告警），待复核 {}，异常 {}\n",
             status,
             health.freshest_market_date,
             health.symbols_on_freshest_market_date,
             health.checked_symbols,
             health.healthy_symbols,
+            health.fallback_verified_symbols,
             health.review_symbols,
             health.critical_symbols,
         )
@@ -5289,7 +5634,10 @@ impl AppContext {
 
     /// TASK-120: Execution Layer — Preclose analysis (Pattern Library filter)
     ///
-    /// Candidate filter: signal >= Buy AND state != NO_TRADE
+    /// Candidate filter: signal >= Buy, ranked by `final_score`, capped at the
+    /// shared execution policy's `max_holdings` (G3, default T2 weak gate).
+    /// The policy only limits *new entries*; it never liquidates an existing
+    /// position — exits stay signal-driven, exactly like the backtest.
     /// Real-time data: Tencent API snapshot
     /// Output: ExecutionDecision list (BuyNow / Wait / NoChase / Reduce / Skip)
     pub fn analyze_preclose(
@@ -5297,7 +5645,12 @@ impl AppContext {
         scope: ReportScope,
     ) -> Result<Vec<execution_engine::ExecutionDecision>> {
         use execution_engine::types::{ExecutionDecision, SkipReason};
-        use core_domain::{SignalLabel, StrategyState};
+        use core_domain::SignalLabel;
+
+        /// Configured cap on concurrent positions for the live path.
+        /// Shared with `run-backtest` so the daily advice and the published
+        /// backtest never disagree about how many names the strategy holds.
+        const LIVE_MAX_HOLDINGS: usize = core_domain::DEFAULT_MAX_HOLDINGS;
 
         // 1. Determine latest available date for this scope
         let available_dates = self.dashboard_available_dates_for_scope(scope)?;
@@ -5305,19 +5658,18 @@ impl AppContext {
             return Ok(vec![]);
         };
 
-        // 2. Load strategy state (hard gate)
+        // 2. Resolve the shared execution policy for the current state.
+        //    G3: same numbers as `run-backtest --use-state-sizing`.
         let strategy_state = market_store::fetch_latest_strategy_state_on_or_before(
             &self.storage,
             latest_date,
             scope,
         )?;
-
-        if let Some(ref state) = strategy_state {
-            if state.state == StrategyState::NoTrade {
-                // All candidates skip due to state gate
-                return Ok(vec![]);
-            }
-        }
+        let policy = core_domain::StatePolicy::live();
+        let limits = match strategy_state.as_ref() {
+            Some(state) => policy.limits(&state.state, LIVE_MAX_HOLDINGS),
+            None => core_domain::StateLimits::unconstrained(LIVE_MAX_HOLDINGS),
+        };
 
         // 3. Load signals for the latest date
         let signals = market_store::fetch_signal_snapshots_for_date_with_scope(
@@ -5326,8 +5678,8 @@ impl AppContext {
             scope,
         )?;
 
-        // 4. Filter candidates: signal >= Buy
-        let candidates: Vec<_> = signals
+        // 4. Filter candidates: signal >= Buy, best score first, capped by policy
+        let mut candidates: Vec<_> = signals
             .into_iter()
             .filter(|s| {
                 matches!(
@@ -5336,6 +5688,13 @@ impl AppContext {
                 )
             })
             .collect();
+        candidates.sort_by(|left, right| {
+            right
+                .final_score
+                .total_cmp(&left.final_score)
+                .then_with(|| left.symbol.cmp(&right.symbol))
+        });
+        candidates.truncate(limits.max_holdings);
 
         if candidates.is_empty() {
             return Ok(vec![]);
@@ -6085,9 +6444,258 @@ fn parse_trust_level(level: &str) -> research_context::TrustLevel {
     }
 }
 
+/// Compare freshly computed verdicts against the ones already published.
+///
+/// A recommendation changing on a date the user has already acted on is a
+/// material event, not a bookkeeping detail: it belongs in the command output so
+/// the revision is attributable. Only called on an explicit history recompute.
+fn detect_strategy_revisions(
+    previous: &BTreeMap<(String, NaiveDate), core_domain::StrategyStateSnapshot>,
+    current: &[core_domain::StrategyStateSnapshot],
+) -> Vec<StrategyRevision> {
+    let mut revisions = Vec::new();
+    for row in current {
+        let Some(before) = previous.get(&(row.scope.clone(), row.date)) else {
+            continue;
+        };
+        if before.state == row.state {
+            continue;
+        }
+        revisions.push(StrategyRevision {
+            date: row.date,
+            scope: row.scope.clone(),
+            from_state: before.state.as_str().to_string(),
+            to_state: row.state.as_str().to_string(),
+            from_exposure_pct: before.recommended_position_pct,
+            to_exposure_pct: row.recommended_position_pct,
+        });
+    }
+    revisions.sort_by(|a, b| a.date.cmp(&b.date).then(a.scope.cmp(&b.scope)));
+    revisions
+}
+
+/// A panel below this share of the trailing norm is treated as mid-session data
+/// and the verdict is withheld.
+///
+/// 0.50 is chosen to be robust in **both** directions. A partial intraday write
+/// is catastrophic, not marginal (12-10 was 3/31 = 0.10 at 14:50), while a
+/// legitimate universe change is a one- or two-symbol step (31 -> 29 = 0.94).
+/// A single 0.95 threshold would catch slightly more bad days but would freeze
+/// the state machine forever the day two symbols are delisted — a stall is
+/// worse than a slightly stale breadth reading.
+const BLOCK_BAR_PANEL_RATIO: f64 = 0.50;
+/// Between `BLOCK` and this ratio the date is still written, but flagged: it is
+/// plausible either as a real suspension or as a late feed.
+const WARN_BAR_PANEL_RATIO: f64 = 0.95;
+/// How many preceding bar dates define the "normal" panel size.
+const BAR_PANEL_REFERENCE_DATES: usize = 20;
+
+/// Outcome of the bar-panel completeness check for one date.
+#[derive(Debug, Clone, PartialEq)]
+enum PanelVerdict {
+    Ok,
+    Warn { actual: usize, reference: usize },
+    Block { actual: usize, reference: usize },
+}
+
+/// Decide whether a date's bar panel is complete enough to justify a frozen verdict.
+///
+/// Pure function so the rule is testable without ClickHouse: `counts` is
+/// distinct-symbol count per date, `candidate_dates` are the dates we are about
+/// to persist.
+///
+/// The reference is the **trailing maximum**, deliberately not the current
+/// universe size. Six industry/theme ETFs only carry bars from 2024, so an
+/// expectation of "31 symbols" would mark every 2020–2023 date as incomplete
+/// and permanently freeze the state machine at 2024. A trailing-only window
+/// also keeps the check point-in-time: it never inspects a future bar.
+fn classify_bar_panel(
+    counts: &HashMap<NaiveDate, usize>,
+    candidate_dates: &BTreeSet<NaiveDate>,
+) -> Vec<(NaiveDate, PanelVerdict)> {
+    let mut history = counts.keys().copied().collect::<Vec<_>>();
+    history.sort();
+    let mut verdicts = Vec::new();
+    for date in candidate_dates {
+        let previous = history
+            .iter()
+            .filter(|history_date| *history_date < date)
+            .rev()
+            .take(BAR_PANEL_REFERENCE_DATES)
+            .filter_map(|history_date| counts.get(history_date).copied())
+            .max()
+            .unwrap_or(0);
+        if previous == 0 {
+            // No reference yet (first day of a fresh database): nothing to
+            // compare against, so do not invent a verdict either way.
+            continue;
+        }
+        let actual = counts.get(date).copied().unwrap_or(0);
+        let ratio = actual as f64 / previous as f64;
+        let verdict = if ratio < BLOCK_BAR_PANEL_RATIO {
+            PanelVerdict::Block { actual, reference: previous }
+        } else if ratio < WARN_BAR_PANEL_RATIO {
+            PanelVerdict::Warn { actual, reference: previous }
+        } else {
+            PanelVerdict::Ok
+        };
+        if verdict != PanelVerdict::Ok {
+            verdicts.push((*date, verdict));
+        }
+    }
+    verdicts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn counts(pairs: &[(&str, usize)]) -> HashMap<NaiveDate, usize> {
+        pairs
+            .iter()
+            .map(|(date, count)| {
+                (
+                    NaiveDate::parse_from_str(date, "%Y-%m-%d").expect("valid date"),
+                    *count,
+                )
+            })
+            .collect()
+    }
+
+    fn dates(list: &[&str]) -> BTreeSet<NaiveDate> {
+        list.iter()
+            .map(|date| NaiveDate::parse_from_str(date, "%Y-%m-%d").expect("valid date"))
+            .collect()
+    }
+
+    #[test]
+    fn partial_bar_panel_blocks_the_verdict() {
+        // 14:50 write on 12-10: three symbols priced against a 31-symbol norm.
+        let map = counts(&[
+            ("2026-12-08", 31),
+            ("2026-12-09", 31),
+            ("2026-12-10", 3),
+        ]);
+        let verdicts = classify_bar_panel(&map, &dates(&["2026-12-10"]));
+        assert_eq!(verdicts.len(), 1);
+        assert_eq!(
+            verdicts[0].1,
+            PanelVerdict::Block { actual: 3, reference: 31 }
+        );
+    }
+
+    #[test]
+    fn full_bar_panel_passes() {
+        let map = counts(&[
+            ("2026-12-09", 31),
+            ("2026-12-10", 31),
+            ("2026-12-11", 31),
+        ]);
+        assert!(classify_bar_panel(&map, &dates(&["2026-12-11"])).is_empty());
+    }
+
+    #[test]
+    fn a_single_suspended_symbol_is_tolerated_silently() {
+        // 30/31 = 0.968: losing one ETF must not even raise a warning.
+        let map = counts(&[("2026-12-09", 31), ("2026-12-10", 30)]);
+        assert!(classify_bar_panel(&map, &dates(&["2026-12-10"])).is_empty());
+    }
+
+    #[test]
+    fn a_permanent_two_symbol_shrink_must_not_stall_the_machine() {
+        // 29/31 = 0.935 < 0.95 but > 0.50: two delisted ETFs must degrade to a
+        // warning. Blocking here would freeze every future date forever, and a
+        // stall is worse than a breadth reading that is slightly optimistic.
+        let map = counts(&[("2026-12-09", 31), ("2026-12-10", 29)]);
+        let verdicts = classify_bar_panel(&map, &dates(&["2026-12-10"]));
+        assert_eq!(
+            verdicts[0].1,
+            PanelVerdict::Warn { actual: 29, reference: 31 }
+        );
+    }
+
+    #[test]
+    fn a_half_empty_panel_blocks() {
+        // 15/31 = 0.48: a late feed, not a universe change.
+        let map = counts(&[("2026-12-09", 31), ("2026-12-10", 15)]);
+        assert_eq!(
+            classify_bar_panel(&map, &dates(&["2026-12-10"]))[0].1,
+            PanelVerdict::Block { actual: 15, reference: 31 }
+        );
+    }
+
+    #[test]
+    fn the_reference_is_trailing_not_the_current_universe() {
+        // 2020: only 25 symbols existed. A universe-based expectation of 31
+        // would reject every pre-2024 date and freeze the state machine there.
+        let map = counts(&[
+            ("2020-01-02", 25),
+            ("2020-01-03", 25),
+            ("2024-01-02", 31),
+        ]);
+        assert!(classify_bar_panel(&map, &dates(&["2020-01-03"])).is_empty());
+    }
+
+    #[test]
+    fn a_date_without_any_prior_history_is_not_judged() {
+        let map = counts(&[("2020-01-02", 12)]);
+        assert!(classify_bar_panel(&map, &dates(&["2020-01-02"])).is_empty());
+    }
+
+    fn state_row(
+        scope: &str,
+        date: NaiveDate,
+        state: core_domain::StrategyState,
+    ) -> core_domain::StrategyStateSnapshot {
+        let position_pct = state.recommended_position_pct();
+        core_domain::StrategyStateSnapshot {
+            date,
+            scope: scope.to_string(),
+            state,
+            state_score: 50.0,
+            transition_reason: "test".to_string(),
+            recommended_position_pct: position_pct,
+        }
+    }
+
+    /// The 2026-12-10 incident: a recompute silently turned CN NO_TRADE 25% into
+    /// CONFIRM_ADD 85% and `LIMIT 1 BY` served the new answer for a day that had
+    /// already been reported. A recompute must now name what it changed.
+    #[test]
+    fn a_flipped_verdict_is_reported_as_a_revision() {
+        let date = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        let mut previous = BTreeMap::new();
+        previous.insert(
+            ("CN".to_string(), date),
+            state_row("CN", date, core_domain::StrategyState::NoTrade),
+        );
+        previous.insert(
+            ("GLOBAL".to_string(), date),
+            state_row("GLOBAL", date, core_domain::StrategyState::DeRisk),
+        );
+        let current = vec![
+            state_row("CN", date, core_domain::StrategyState::ConfirmAdd),
+            // Same verdict: recomputation is idempotent here and must stay quiet.
+            state_row("GLOBAL", date, core_domain::StrategyState::DeRisk),
+        ];
+
+        let revisions = detect_strategy_revisions(&previous, &current);
+
+        assert_eq!(revisions.len(), 1, "only the flipped scope is a revision");
+        assert_eq!(revisions[0].scope, "CN");
+        assert_eq!(revisions[0].from_state, "NO_TRADE");
+        assert_eq!(revisions[0].to_state, "CONFIRM_ADD");
+        assert_eq!(revisions[0].from_exposure_pct, 25.0);
+        assert_eq!(revisions[0].to_exposure_pct, 85.0);
+    }
+
+    #[test]
+    fn an_unpublished_date_is_not_a_revision() {
+        let date = NaiveDate::from_ymd_opt(2026, 12, 11).unwrap();
+        let previous = BTreeMap::new();
+        let current = vec![state_row("CN", date, core_domain::StrategyState::DeRisk)];
+        assert!(detect_strategy_revisions(&previous, &current).is_empty());
+    }
 
     #[test]
     fn portfolio_context_missing_file_returns_empty() {
@@ -6141,10 +6749,10 @@ mod tests {
             .join("portfolio.toml");
         let section = portfolio_context_section_from_path(&path);
         assert!(section.contains("组合持仓背景"), "missing section header: {section}");
-        // Layered exposure counts from the real 18-position file (6/5/7).
+        // Layered exposure counts from the real 19-position file (6/5/8).
         assert!(section.contains("EXACT 持仓：6"), "missing EXACT count: {section}");
         assert!(section.contains("PROXY 持仓：5"), "missing PROXY count: {section}");
-        assert!(section.contains("UNMAPPED 持仓：7"), "missing UNMAPPED count: {section}");
+        assert!(section.contains("UNMAPPED 持仓：8"), "missing UNMAPPED count: {section}");
         // Invariant line: proxy_symbol never establishes economic identity.
         assert!(
             section.contains("proxy_symbol 不确立与 fund_code 的底层经济等同"),
@@ -6938,27 +7546,6 @@ mod tests {
         assert!(factors.contains(&"macro_severely_stale".to_string()));
     }
 
-    #[test]
-    fn generate_recommendation_exit_when_breadth_below_20() {
-        let _ctx = AppContext::new(StorageConfig::default());
-        let context = build_research_context(15.0, 0.0, llm_context::LiquidityPressure::Low, 0);
-        assert_eq!(generate_recommendation(&context), "exit");
-    }
-
-    #[test]
-    fn generate_recommendation_reduce_exposure_when_breadth_below_30() {
-        let _ctx = AppContext::new(StorageConfig::default());
-        let context = build_research_context(25.0, 0.0, llm_context::LiquidityPressure::Low, 0);
-        assert_eq!(generate_recommendation(&context), "reduce_exposure");
-    }
-
-    #[test]
-    fn generate_recommendation_maintain_when_breadth_above_50() {
-        let _ctx = AppContext::new(StorageConfig::default());
-        let context = build_research_context(60.0, 0.0, llm_context::LiquidityPressure::Low, 0);
-        assert_eq!(generate_recommendation(&context), "maintain");
-    }
-
     /// V7.3.1: Integration smoke test for the Consensus vertical slice.
     ///
     /// This test does not hit the database; it verifies that a `ConsensusSummary`
@@ -7082,5 +7669,300 @@ mod tests {
         assert!(markdown.contains("does not provide buy/sell recommendations"));
         assert!(!markdown.contains("Buy"));
         assert!(!markdown.contains("Sell"));
+    }
+}
+
+impl AppContext {
+    /// L4: one-page focus-symbol scenario pack (markdown).
+    ///
+    /// Sections: market state + constraint summary / up to 10 scenario rows /
+    /// one-line note for unmapped active funds. Deterministic, no LLM.
+    pub fn focus_scenarios_markdown(&self, scope: ReportScope) -> Result<String> {
+        use core_domain::l4::{build_scenario, check_constraints, focus_symbols, render_markdown, FocusCandidate, PositionClass, ScenarioInput, WeightedHolding};
+        use core_domain::{AssetType, MappingQuality};
+
+        let dates = self.dashboard_available_dates_for_scope(scope)?;
+        let Some(date) = dates.first().copied() else {
+            return Ok("无可用日期\n".to_string());
+        };
+        let signals = market_store::fetch_signal_snapshots_for_date_with_scope(&self.storage, date, scope)?;
+        let state = market_store::fetch_latest_strategy_state_on_or_before(&self.storage, date, scope)?;
+        let policy = core_domain::StatePolicy::live();
+        let limits = state.as_ref().map(|s| policy.limits(&s.state, core_domain::DEFAULT_MAX_HOLDINGS));
+        let slots = limits
+            .map(|l| l.max_holdings)
+            .unwrap_or(core_domain::DEFAULT_MAX_HOLDINGS);
+
+        let instrument_names: std::collections::HashMap<String, String> = StorageConfig::project_root()
+            .ok()
+            .and_then(|root| std::fs::read_to_string(root.join("config").join("universe.json")).ok())
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|value| value.get("instruments").and_then(|v| v.as_array()).map(|rows| {
+                rows.iter()
+                    .filter_map(|row| Some((
+                        row.get("symbol")?.as_str()?.to_string(),
+                        row.get("name")?.as_str()?.to_string(),
+                    )))
+                    .collect()
+            }))
+            .unwrap_or_default();
+
+        let portfolio = StorageConfig::project_root()
+            .ok()
+            .and_then(|root| std::fs::read_to_string(root.join("config").join("portfolio.toml")).ok())
+            .and_then(|raw| toml::from_str::<core_domain::PortfolioConfig>(&raw).ok());
+
+        let find_pos = |symbol: &str| {
+            portfolio.as_ref().and_then(|cfg| {
+                cfg.positions.iter().find(|p| {
+                    p.enabled && (p.underlying_symbol == symbol || p.proxy_symbol == symbol)
+                })
+            })
+        };
+
+        // Total weight across enabled positions, expressed as a share of TOTAL
+        // assets (the 2026-12-10 screenshot put 34.33% in the money-market
+        // fund, so equity is 65.67%). `fully_deployed` therefore means "no cash
+        // left", which is NOT the current state — the earlier version read a
+        // 100% equity-normalised sum and wrongly reported zero bullets.
+        let total_weight: f64 = portfolio
+            .as_ref()
+            .map(|cfg| {
+                cfg.positions
+                    .iter()
+                    .filter(|p| p.enabled)
+                    .filter_map(|p| p.weight)
+                    .sum()
+            })
+            .unwrap_or(0.0);
+        let cash_pct = portfolio
+            .as_ref()
+            .and_then(|cfg| cfg.account.as_ref())
+            .map(|a| a.cash_pct());
+        let fully_deployed = total_weight >= 99.5;
+
+        let mut candidates: Vec<FocusCandidate> = signals
+            .iter()
+            .map(|s| {
+                let pos = find_pos(&s.symbol);
+                FocusCandidate {
+                    symbol: s.symbol.clone(),
+                    label: s.signal_label.clone(),
+                    score: s.final_score,
+                    held: pos.is_some(),
+                    monitor_only: pos.map(|p| p.monitor_only).unwrap_or(false),
+                }
+            })
+            .collect();
+        let picked = focus_symbols(&mut candidates, 10);
+
+        let mut rows = Vec::new();
+        for symbol in &picked {
+            let Some(sig) = signals.iter().find(|s| &s.symbol == symbol) else { continue };
+            let pos = find_pos(symbol);
+            let class = match pos {
+                None => PositionClass::Empty,
+                Some(p) => PositionClass::from_weight(p.weight),
+            };
+            // P&L: `cost_basis` is a fund NAV while mapped prices are index
+            // points / ETF quotes, so they are never comparable and must not be
+            // divided. The app's own `holding_pnl_pct` is used instead — it is
+            // the fund's weighted-average return net of fees (and FX for QDII),
+            // read on `pnl_as_of_date`. It is therefore a point-in-time figure,
+            // not a live one, and the header says so.
+            let pnl_pct: Option<f64> = pos.and_then(|p| p.holding_pnl_pct);
+            // Peak drawdown needs a price series over the holding window, which
+            // requires a verified purchase date. Left unset so the trailing-stop
+            // line reports as conditional rather than firing on a guess.
+            let drawdown_pct: Option<f64> = None;
+            let baseline_verified = pos.map(|p| p.baseline_verified).unwrap_or(false);
+            let tranches_left = if fully_deployed {
+                Some(0)
+            } else {
+                pos.and_then(|p| p.remaining_tranches())
+            };
+            let last_add_days = pos
+                .and_then(|p| p.purchase_date)
+                .map(|d| (date - d).num_days());
+            // A declared lower bound ("built at least 3 months ago") settles
+            // the interval leg without any exact date.
+            let last_add_at_least_days = pos.and_then(|p| p.last_add_at_least_days);
+            // Forward anchor for the drop-step leg. Nothing historical is
+            // reconstructed; the anchor is whatever was captured last time.
+            let pnl_anchor_pct = pos.and_then(|p| p.pnl_anchor_pct);
+            rows.push(build_scenario(&ScenarioInput {
+                symbol: &sig.symbol,
+                name: pos
+                    .map(|p| p.fund_name.as_str())
+                    .or_else(|| instrument_names.get(&sig.symbol).map(|n| n.as_str()))
+                    .unwrap_or(&sig.symbol),
+                score: sig.final_score,
+                label: sig.signal_label.clone(),
+                state: state.as_ref().map(|s| &s.state),
+                class,
+                pnl_pct,
+                slots_left: Some(slots),
+                role: pos.and_then(|p| p.role),
+                tranches_left,
+                last_add_days,
+                last_add_at_least_days,
+                pnl_anchor_pct,
+                baseline_verified,
+                drawdown_pct,
+            }));
+        }
+
+        let mut constraints = Vec::new();
+        let mut has_weighted_holdings = false;
+        if let Some(cfg) = portfolio.as_ref() {
+            let holdings: Vec<WeightedHolding> = cfg
+                .positions
+                .iter()
+                .filter(|p| p.enabled && p.weight.is_some())
+                .map(|p| WeightedHolding {
+                    code: p.fund_code.clone(),
+                    weight: p.weight.unwrap_or(0.0),
+                    theme: p.resolved_theme().to_string(),
+                    hk: p.is_hk(),
+                    days_held: p.purchase_date.map(|d| (date - d).num_days()),
+                })
+                .collect();
+            has_weighted_holdings = !holdings.is_empty();
+            constraints = check_constraints(&holdings, 20.0, 30.0, 40.0, 7);
+        }
+
+        let state_text = state
+            .as_ref()
+            .map(|s| format!("{:?}", s.state))
+            .unwrap_or_else(|| "无状态".to_string());
+        let exposure = limits.map(|l| l.exposure * 100.0).unwrap_or(100.0);
+        let mut out = String::new();
+        out.push_str(&format!("## 当日市场状态\n- {} {}：{}，按 T2 现算暴露 {:.0}%（名额 {}）\n", scope, date, state_text, exposure, slots));
+        if let Some(cfg) = portfolio.as_ref() {
+            let enabled = cfg.positions.iter().filter(|p| p.enabled).count();
+            let annotated = cfg
+                .positions
+                .iter()
+                .filter(|p| p.enabled && p.role.is_some())
+                .count();
+            out.push_str(&format!(
+                "- 组合合计权重 {:.2}%{}{}",
+                total_weight,
+                cash_pct
+                    .map(|c| format!("，现金 {:.2}%", c))
+                    .unwrap_or_default(),
+                if fully_deployed {
+                    "：**无可用子弹，任何加仓必须先有卖出**"
+                } else {
+                    "：存在可用额度"
+                },
+            ));
+            out.push_str(&format!("；角色已标注 {}/{} 只\n", annotated, enabled));
+            if let Some(account) = cfg.account.as_ref() {
+                out.push_str(&format!(
+                    "- 账户：总资产 {:.2}，现金 {:.2}（{:.2}%），权益 {:.2}（{:.2}%）截至 {}\n",
+                    account.total_assets,
+                    account.cash,
+                    account.cash_pct(),
+                    account.equity(),
+                    account.equity_pct(),
+                    account.as_of
+                ));
+            }
+            if let Some(ret) = cfg.equity_return_pct() {
+                let losers = cfg
+                    .positions
+                    .iter()
+                    .filter(|p| p.enabled && p.holding_pnl_pct.map(|r| r < 0.0).unwrap_or(false))
+                    .count();
+                out.push_str(&format!(
+                    "- 权益整体收益率 {:.2}%（成本加权）；{}/{} 只浮亏，最深 {:.2}%\n",
+                    ret,
+                    losers,
+                    enabled,
+                    cfg.positions
+                        .iter()
+                        .filter(|p| p.enabled)
+                        .filter_map(|p| p.holding_pnl_pct)
+                        .fold(0.0_f64, |acc, r| acc.min(r))
+                ));
+            }
+        }
+        if constraints.is_empty() {
+            if has_weighted_holdings {
+                out.push_str(
+                    "- 约束：无冲突（单只 ≤20% / 主题 ≤30% / 港股合计 ≤40% / 7 天费率锁 均未触发）\n",
+                );
+            } else {
+                out.push_str("- 约束：无冲突（未填权重则不检查占比/费率）\n");
+            }
+        } else {
+            for line in &constraints {
+                out.push_str(&format!("- 约束：{}\n", line));
+            }
+        }
+
+        // Deep-loss roster, printed independently of the focus list.
+        //
+        // Three funds share one mapped symbol (012805 / 024038 / 026755 all sit
+        // on HSTECH) and `find_pos` returns only the first match, so a
+        // signal-ranked 10-row focus list can silently hide two thirds of a
+        // theme's damage. This roster reads `portfolio.toml` directly, so it
+        // cannot drop a holding no matter how the signals rank.
+        if let Some(cfg) = portfolio.as_ref() {
+            let mut deep: Vec<&core_domain::Position> = cfg
+                .positions
+                .iter()
+                .filter(|p| p.enabled)
+                .filter(|p| {
+                    p.holding_pnl_pct
+                        .map(|r| r <= core_domain::l4::DEEP_LOSS_PCT)
+                        .unwrap_or(false)
+                })
+                .collect();
+            if !deep.is_empty() {
+                deep.sort_by(|a, b| {
+                    a.holding_pnl_pct
+                        .unwrap_or(0.0)
+                        .total_cmp(&b.holding_pnl_pct.unwrap_or(0.0))
+                });
+                let deep_weight: f64 = deep.iter().filter_map(|p| p.weight).sum();
+                out.push_str(&format!(
+                    "\n## 深套清单（≤ {:.0}%，禁止摊薄）合计 {:.2}% 权重 / {} 只\n",
+                    core_domain::l4::DEEP_LOSS_PCT,
+                    deep_weight,
+                    deep.len()
+                ));
+                for p in deep {
+                    let symbol = if p.underlying_symbol.is_empty() {
+                        p.proxy_symbol.as_str()
+                    } else {
+                        p.underlying_symbol.as_str()
+                    };
+                    out.push_str(&format!(
+                        "- {} {} {:.2}%（{}）→ 反弹至 {:.0}% 减 1/3\n",
+                        p.fund_code,
+                        p.fund_name,
+                        p.holding_pnl_pct.unwrap_or(0.0),
+                        if symbol.is_empty() { "无映射" } else { symbol },
+                        core_domain::l4::DEEP_LOSS_TRIM_BOUNCE_PCT
+                    ));
+                }
+            }
+        }
+        out.push_str("\n## 焦点标的\n");
+        out.push_str(&render_markdown(&rows));
+        if rows.is_empty() {
+            out.push_str("（今日无焦点标的）\n");
+        }
+        let actives: Vec<&str> = portfolio
+            .as_ref()
+            .map(|cfg| cfg.positions.iter()
+                .filter(|p| p.enabled && p.asset_type == AssetType::Active && p.mapping_quality == MappingQuality::Unmapped)
+                .map(|p| p.fund_name.as_str())
+                .collect())
+            .unwrap_or_default();
+        out.push_str(&format!("\n## 主动基金提示\n- UNMAPPED 主动基金 {} 只：{}（无映射，系统不产生买卖信号；回撤 ≤-15% 仅作观察）\n", actives.len(), actives.join("、")));
+        Ok(out)
     }
 }

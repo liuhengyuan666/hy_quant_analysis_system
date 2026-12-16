@@ -219,7 +219,19 @@ fn build_snapshot_context(snapshot: &DashboardSnapshot) -> String {
 
     ctx.push_str(&format!("**Regime**: {}\n", snapshot.regime_label));
     ctx.push_str(&format!("**流动性评分**: {:.1}\n", snapshot.liquidity_score));
-    ctx.push_str(&format!("**Regime 数据新鲜度**: {} 天\n", snapshot.regime_stale_days.max(0)));
+    // Two separate facts: the regime row's own freshness, and how old the macro
+    // inputs behind it are. FRED publishes with a 1-4 day lag, so a same-day
+    // regime can legitimately sit on multi-day-old macro data.
+    ctx.push_str(&format!(
+        "**Regime 数据日期**: {}（滞后 {} 天）\n",
+        snapshot.regime_as_of_date,
+        snapshot.regime_stale_days.max(0)
+    ));
+    ctx.push_str(&format!(
+        "**宏观输入截至**: {}（滞后 {} 天，上游发布延迟，非市场状态过期）\n",
+        snapshot.macro_as_of_date,
+        snapshot.macro_stale_days.max(0)
+    ));
     if let Some(ref env) = snapshot.environment {
         ctx.push_str(&format!(
             "**Environment**: {} (breadth: {})\n",

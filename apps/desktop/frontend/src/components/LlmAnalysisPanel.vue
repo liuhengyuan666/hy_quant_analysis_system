@@ -8,6 +8,7 @@ import {
   updateLlmError,
 } from '../store.js';
 import { marked } from 'marked';
+import DOMPurify from 'dompurify';
 import { llmApi } from '../api/tauri.js';
 
 const { t, te } = useI18n();
@@ -92,7 +93,9 @@ function renderMarkdown(text) {
     .replaceAll('"', '&quot;')
     .replaceAll("'", '&#39;');
 
-  return marked.parse(escaped);
+  // Defence in depth: escaping already removes raw HTML, DOMPurify also
+  // strips javascript:/data: URLs and inline event handlers.
+  return DOMPurify.sanitize(marked.parse(escaped), { USE_PROFILES: { html: true } });
 }
 </script>
 

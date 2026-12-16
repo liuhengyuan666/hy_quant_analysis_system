@@ -9,6 +9,8 @@ pub struct InferenceConfig {
     pub temperature: f64,
     pub seed: Option<u64>,
     pub max_tokens: usize,
+    /// `None` = thinking disabled (provider default for DeepSeek V4.x).
+    pub thinking: Option<bool>,
 }
 
 impl InferenceConfig {
@@ -16,6 +18,7 @@ impl InferenceConfig {
         LlmCallConfig {
             temperature: self.temperature,
             max_tokens: self.max_tokens,
+            thinking: self.thinking,
             seed: self.seed,
         }
     }

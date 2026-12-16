@@ -142,12 +142,29 @@ pub fn build_market_regimes(
         let Some((macro_as_of_date, macro_risk_score, macro_liquidity_score)) = (|| {
             let mut factor_dates = Vec::new();
 
+            // Point-in-time rule: a macro factor dated `d` may only inform a
+            // market date `T` when `d < T`, never `d == T`.
+            //
+            // Every factor here is a US observation (VIXCLS / DGS10 / DTWEXBGS /
+            // DFF). A US session dated `d` closes at 05:00 Beijing on `d + 1`,
+            // i.e. AFTER the A-share close of day `d` itself. So `d == T` is
+            // information that did not exist when T's state was first published.
+            //
+            // At first-publication time the old `range(..=date)` happened to
+            // pick `d = T-1` anyway (T's US close had not happened yet), so this
+            // restriction does not change what a same-day run sees. It changes
+            // RECOMPUTATION: without it, recomputing T after the US session
+            // closed silently injects T's US close into T's own state. Measured
+            // 2026-12-11: 12-10 CN risk_score 43.29 (run at 23:56 on 12-10) vs
+            // 27.74 (rerun at 15:48 on 12-11), flipping CN from NO_TRADE 25% to
+            // CONFIRM_ADD 85% — a one-session look-ahead that rewrote a
+            // published conclusion.
             let resolve_group = |names: &[&str], factor_dates: &mut Vec<NaiveDate>| {
                 let values = names
                     .iter()
                     .filter_map(|factor_name| {
                         let history = factor_history.get(*factor_name)?;
-                        let (as_of_date, score) = history.range(..=date).next_back()?;
+                        let (as_of_date, score) = history.range(..date).next_back()?;
                         factor_dates.push(*as_of_date);
                         Some(*score)
                     })
@@ -233,46 +250,44 @@ pub fn build_strategy_state(
     let env_score = environment.environment_score;
     let stress = environment.stress_proxy_score;
 
-    let (state, reason, position_pct) = if liquidity < 20.0 || (trend < 25.0 && risk > 75.0) {
+    let (state, reason) = if liquidity < 20.0 || (trend < 25.0 && risk > 75.0) {
         (
             StrategyState::NoTrade,
             "流动性极度紧张或市场极度低迷，全面观望",
-            0.0,
         )
     } else if trend < 45.0 && breadth < 35.0 && env_score < 45.0 && risk < 65.0 {
         (
             StrategyState::LeftProbe,
             "市场低迷但未到崩溃边缘，可能触底，小仓位试探",
-            20.0,
         )
     } else if trend > 70.0 && risk < 40.0 && breadth > 50.0 && env_score > 60.0 && stress < 60.0 {
         (
             StrategyState::FullTrend,
             "趋势明确，风险可控，广度健康，满仓操作",
-            100.0,
         )
     } else if trend > 55.0 && env_score > 50.0 && breadth > 35.0 && risk < 55.0 {
-        (StrategyState::ConfirmAdd, "趋势初步确认，逐步加仓", 60.0)
+        (StrategyState::ConfirmAdd, "趋势初步确认，逐步加仓")
     } else if trend < 55.0 || risk > 60.0 || stress > 70.0 {
-        (
-            StrategyState::DeRisk,
-            "趋势减弱或风险/压力上升，降低仓位",
-            30.0,
-        )
+        (StrategyState::DeRisk, "趋势减弱或风险/压力上升，降低仓位")
     } else {
-        (StrategyState::NoTrade, "市场状态不明确，保持观望", 0.0)
+        (StrategyState::NoTrade, "市场状态不明确，保持观望")
     };
 
     let state_score = (trend * 0.35 + (100.0 - risk) * 0.25 + breadth * 0.20 + env_score * 0.20)
         .clamp(0.0, 100.0);
 
+    // G3 single source of truth: never persist a literal here. Until 2026-12-08
+    // this function hardcoded 0/20/60/100/30, so `strategy_state.recommended_position_pct`
+    // kept legacy numbers while the live preclose layer and the L4 pack already
+    // computed 25/50/85/100/55 from `StatePolicy`. Same day, two answers.
+    let recommended_position_pct = state.recommended_position_pct();
     StrategyStateSnapshot {
         date: regime.date,
         scope: regime.market.clone(),
         state,
         state_score,
         transition_reason: reason.to_string(),
-        recommended_position_pct: position_pct,
+        recommended_position_pct,
     }
 }
 
@@ -635,6 +650,60 @@ mod tests {
             .collect()
     }
 
+    /// A macro factor dated `T` carries the US session that only closes at
+    /// 05:00 Beijing on `T+1`. It therefore must never inform the market state
+    /// of `T` itself — otherwise recomputing a published day after the US close
+    /// silently rewrites it (the 2026-12-10 CN 25% -> 85% flip).
+    #[test]
+    fn macro_factor_dated_t_is_never_used_for_market_date_t() {
+        let start = NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
+        let dates = (0..65)
+            .map(|offset| start + chrono::Duration::days(offset))
+            .collect::<Vec<_>>();
+        let last = *dates.last().unwrap();
+        let macro_snapshots = dates
+            .iter()
+            .flat_map(|date| {
+                // Baseline risk 20 everywhere, then a violent 95 printed on the
+                // final US session. If the cutoff leaks, T's own risk jumps.
+                let vix = if *date == last { 95.0 } else { 20.0 };
+                [
+                    ("vix", vix),
+                    ("dollar_index", 20.0),
+                    ("us10y", 50.0),
+                    ("fed_funds", 50.0),
+                ]
+                .into_iter()
+                .map(move |(factor_name, factor_score)| MacroSnapshot {
+                    date: *date,
+                    factor_name: factor_name.to_string(),
+                    factor_value: factor_score,
+                    factor_score,
+                    factor_source: "test".to_string(),
+                })
+            })
+            .collect::<Vec<_>>();
+        let cn_anchor = build_anchor("000300", &vec![10.0; 65]);
+        let hk_anchor = build_anchor("HSI", &vec![10.0; 65]);
+
+        let rows = build_market_regimes(&macro_snapshots, &cn_anchor, &hk_anchor);
+        let cn_last = rows
+            .iter()
+            .find(|row| row.date == last && row.market == "CN")
+            .expect("CN row for the last date");
+
+        assert!(
+            (cn_last.risk_score - 20.0).abs() < 1e-9,
+            "T must use T-1 factors, got risk {}",
+            cn_last.risk_score
+        );
+        assert_eq!(
+            cn_last.macro_as_of_date,
+            last - chrono::Duration::days(1),
+            "macro as-of must be strictly before the market date"
+        );
+    }
+
     #[test]
     fn build_market_regimes_outputs_global_cn_hk_rows() {
         let start = NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
@@ -690,6 +759,61 @@ mod tests {
         );
         assert!(
             by_scope.get("HK").unwrap().trend_score < by_scope.get("GLOBAL").unwrap().trend_score
+        );
+    }
+
+    fn regime_fixture(trend: f64, liquidity: f64, risk: f64) -> MarketRegimeSnapshot {
+        let date = NaiveDate::from_ymd_opt(2026, 12, 8).unwrap();
+        MarketRegimeSnapshot {
+            date,
+            macro_as_of_date: date,
+            market: "GLOBAL".to_string(),
+            trend_score: trend,
+            liquidity_score: liquidity,
+            risk_score: risk,
+            regime_label: "risk_off".to_string(),
+        }
+    }
+
+    fn environment_fixture(breadth: f64, score: f64, stress: f64) -> EnvironmentSnapshot {
+        let date = NaiveDate::from_ymd_opt(2026, 12, 8).unwrap();
+        EnvironmentSnapshot {
+            date,
+            scope: "GLOBAL".to_string(),
+            regime_as_of_date: date,
+            breadth_as_of_date: date,
+            stress_as_of_date: date,
+            breadth_eligible_count: 20,
+            breadth_above_count: 6,
+            breadth_pct: breadth,
+            breadth_pct_sma5: Some(breadth),
+            breadth_5d_delta: Some(0.0),
+            breadth_state: "neutral".to_string(),
+            volume_expansion_pct: Some(0.0),
+            turnover_coverage_pct: None,
+            liquidity_proxy_score: score,
+            stress_proxy_score: stress,
+            environment_score: score,
+            environment_label: "fragile".to_string(),
+        }
+    }
+
+    #[test]
+    fn de_risk_persists_policy_exposure_not_legacy_ladder() {
+        let snapshot = build_strategy_state(
+            &regime_fixture(45.0, 40.0, 50.0),
+            &environment_fixture(30.0, 40.0, 50.0),
+        );
+        assert_eq!(snapshot.state, StrategyState::DeRisk);
+        // T2 (weak) resolves DE_RISK to 55%. Before 2026-12-08 this function
+        // hardcoded 30%, which is what the daily report kept showing.
+        assert!((snapshot.recommended_position_pct - 55.0).abs() < 1e-9);
+        assert!(
+            (snapshot.recommended_position_pct
+                - core_domain::StatePolicy::live().exposure_pct(&snapshot.state))
+            .abs()
+                < 1e-9,
+            "persisted exposure must equal the policy value"
         );
     }
 }

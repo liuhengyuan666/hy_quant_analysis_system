@@ -1,0 +1,32 @@
+{
+  "conditions_analyzed": [
+    "srd-strong",
+    "stretch-extreme-crowding-momentum"
+  ],
+  "from": "2026-09-04",
+  "generated_at": "2026-12-03T17:12:58.647700+00:00",
+  "schema_version": "v1",
+  "scope_summaries": [
+    {
+      "conditions": [
+        "srd-strong",
+        "stretch-extreme-crowding-momentum"
+      ],
+      "evidence_count": 4,
+      "from": "2026-09-04",
+      "horizons": [
+        20,
+        60
+      ],
+      "scope": "CN",
+      "to": "2026-12-03"
+    }
+  ],
+  "scopes": [
+    "CN"
+  ],
+  "to": "2026-12-03",
+  "top_candidates": [],
+  "total_candidates": 0,
+  "total_evidence": 4
+}

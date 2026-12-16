@@ -22,11 +22,14 @@ config/fred.*.toml
 # Portfolio Context (user holdings — personal, NOT for public repo)
 config/portfolio.toml
 config/portfolio.*.toml
+config/portfolio.toml.bak-*
 !config/portfolio.toml.example
 
 # Reports / generated outputs
 /reports/*.md
 /reports/*.png
+# Intraday check runtime logs (one file per trading day; not source)
+/reports/intraday/
 
 # IDE / OS
 /.idea/
@@ -46,6 +49,8 @@ audit_result.json
 
 # Session artifacts
 .opencode/
+.workbuddy/
+.memguard/*.json
 .memguard/backups/
 .omo/run-continuation/
 

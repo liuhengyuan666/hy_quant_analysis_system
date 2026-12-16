@@ -344,13 +344,15 @@ impl DashboardInsightComposer {
             .unwrap_or("review");
 
         let regime_label = snapshot.regime_label.as_str();
-        let regime_stale_days = snapshot.regime_stale_days;
+        // Upstream macro publication lag (FRED is 1-4 days behind). The regime
+        // row itself is usually same-day, so freshness phrasing must use this.
+        let macro_stale_days = snapshot.macro_stale_days;
         let risk_score = snapshot.risk_score;
 
         // ---------- Headline ----------
         let headline = if trust_level == "degraded" {
             "数据可信度受限，建议谨慎参考".to_string()
-        } else if regime_stale_days > 5 {
+        } else if macro_stale_days > 5 {
             "宏观数据滞后，市场判断进入观察阶段".to_string()
         } else {
             match regime_label {
@@ -369,10 +371,10 @@ impl DashboardInsightComposer {
             Self::regime_display_name(regime_label)
         ));
 
-        if regime_stale_days > 0 {
+        if macro_stale_days > 0 {
             summary_parts.push(format!(
-                "宏观数据已滞后 {} 天，此前判断的确认度下降。",
-                regime_stale_days
+                "宏观输入数据已滞后 {} 天（上游发布延迟，非市场状态过期），此前判断的确认度下降。",
+                macro_stale_days
             ));
         }
 
@@ -410,7 +412,7 @@ impl DashboardInsightComposer {
             }
         }
 
-        if regime_stale_days > 3 {
+        if macro_stale_days > 3 {
             implications.push("宏观确认度下降，新入场信号可靠性降低。".to_string());
         }
 
@@ -452,7 +454,7 @@ impl DashboardInsightComposer {
             }
         }
 
-        if regime_stale_days > 3 {
+        if macro_stale_days > 3 {
             recommendations.push("等待新的宏观数据确认后再做重大调仓。".to_string());
         }
 
@@ -472,17 +474,17 @@ impl DashboardInsightComposer {
             base_confidence * 0.5
         } else if trust_level == "review" {
             base_confidence * 0.8
-        } else if regime_stale_days > 3 {
+        } else if macro_stale_days > 3 {
             base_confidence * 0.85
         } else {
             base_confidence
         };
 
         // ---------- Regime transition ----------
-        let regime_transition = if regime_stale_days > 0 {
+        let regime_transition = if macro_stale_days > 0 {
             Some(format!(
-                "宏观数据滞后 {} 天，当前 regime 基于 {} 数据",
-                regime_stale_days, snapshot.regime_as_of_date
+                "宏观输入滞后 {} 天（regime 截至 {}，宏观数据截至 {}，属上游发布延迟）",
+                macro_stale_days, snapshot.regime_as_of_date, snapshot.macro_as_of_date
             ))
         } else {
             None

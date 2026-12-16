@@ -187,22 +187,3 @@ pub(crate) fn identify_risk_factors(context: &llm_context::ResearchContext) -> V
 
     factors
 }
-
-/// Generate recommendation
-#[allow(dead_code)]
-pub(crate) fn generate_recommendation(context: &llm_context::ResearchContext) -> String {
-    if context.breadth.breadth_pct < 20.0 {
-        "exit".to_string()
-    } else if context.breadth.breadth_pct < 30.0
-        || matches!(
-            context.liquidity.pressure,
-            llm_context::LiquidityPressure::Critical
-        )
-    {
-        "reduce_exposure".to_string()
-    } else if context.breadth.breadth_pct < 50.0 {
-        "increase_quality".to_string()
-    } else {
-        "maintain".to_string()
-    }
-}

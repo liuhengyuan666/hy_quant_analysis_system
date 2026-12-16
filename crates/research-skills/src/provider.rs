@@ -6,6 +6,8 @@ pub struct LlmCallConfig {
     pub temperature: f64,
     pub max_tokens: usize,
     pub seed: Option<u64>,
+    /// `None` = provider default (thinking disabled for DeepSeek V4.x).
+    pub thinking: Option<bool>,
 }
 
 /// Trait for LLM providers (OpenAI, DeepSeek, etc.)

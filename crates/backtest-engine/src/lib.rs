@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::NaiveDate;
-use core_domain::{DailyBar, SignalLabel, SignalSnapshot, StrategyState, StrategyStateSnapshot};
+use core_domain::{
+    DailyBar, SignalLabel, SignalSnapshot, StatePolicy, StrategyStateSnapshot,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -15,7 +17,20 @@ pub struct BacktestConfig {
     pub signal_scope: String,
     pub regime_basis_scope: String,
     pub use_strategy_state: bool,
+    /// Execution policy shared with the live preclose layer (G3).
+    #[serde(default)]
+    pub state_policy: StatePolicy,
     pub drawdown_limit_pct: Option<f64>,
+    /// Inclusive start of the measurement window. `None` = full history.
+    ///
+    /// Recorded in `config_summary` so a published CAGR can be traced back to
+    /// the exact window it was measured on — the 2020–2026 baseline and the
+    /// 2017–2026 full history produce different CAGR/Sharpe on identical code.
+    #[serde(default)]
+    pub window_start: Option<NaiveDate>,
+    /// Inclusive end of the measurement window. `None` = latest available.
+    #[serde(default)]
+    pub window_end: Option<NaiveDate>,
 }
 
 impl Default for BacktestConfig {
@@ -23,14 +38,17 @@ impl Default for BacktestConfig {
         Self {
             strategy_name: "SIGNAL_PORTFOLIO_V1".to_string(),
             initial_capital: 1_000_000.0,
-            max_holdings: 3,
+            max_holdings: core_domain::DEFAULT_MAX_HOLDINGS,
             fee_rate: 0.001,
             slippage_rate: 0.0005,
             analysis_scope: "GLOBAL".to_string(),
             signal_scope: "GLOBAL".to_string(),
             regime_basis_scope: "GLOBAL".to_string(),
             use_strategy_state: false,
+            state_policy: StatePolicy::default(),
             drawdown_limit_pct: None,
+            window_start: None,
+            window_end: None,
         }
     }
 }
@@ -174,27 +192,48 @@ fn format_config_summary(config: &BacktestConfig) -> String {
         config.initial_capital, config.max_holdings, config.fee_rate, config.slippage_rate
     );
     if !config.use_strategy_state && config.drawdown_limit_pct.is_none() {
-        return base;
+        let mut summary = base;
+        if let Some(start) = config.window_start {
+            summary.push_str(&format!(", window_start={start}"));
+        }
+        if let Some(end) = config.window_end {
+            summary.push_str(&format!(", window_end={end}"));
+        }
+        return summary;
     }
-    format!(
-        "{}, use_strategy_state={}, drawdown_limit_pct={}",
+    let mut summary = format!(
+        "{}, use_strategy_state={}, state_policy={}, drawdown_limit_pct={}",
         base,
         config.use_strategy_state,
+        config.state_policy.name(),
         config
             .drawdown_limit_pct
             .map(|value| format!("{value:.4}"))
             .unwrap_or_else(|| "none".to_string())
-    )
+    );
+    if let Some(start) = config.window_start {
+        summary.push_str(&format!(", window_start={start}"));
+    }
+    if let Some(end) = config.window_end {
+        summary.push_str(&format!(", window_end={end}"));
+    }
+    summary
 }
 
-fn state_limits(state: &StrategyState, max_holdings: usize) -> (usize, f64) {
-    match state {
-        StrategyState::NoTrade => (0, 0.0),
-        StrategyState::LeftProbe => (1, 0.2),
-        StrategyState::ConfirmAdd => (2, 0.6),
-        StrategyState::FullTrend => (max_holdings, 1.0),
-        StrategyState::DeRisk => (1, 0.3),
+/// New entries allowed on this bar.
+///
+/// A state downgrade only shrinks this number; it never forces an exit. Exits
+/// are driven solely by the held symbol's own `Reduce`/`Sell` signal. Keeping
+/// this rule in one place is what keeps the live layer as slow as the backtest.
+fn planned_entry_slots(
+    effective_max_holdings: usize,
+    held: usize,
+    drawdown_triggered: bool,
+) -> usize {
+    if drawdown_triggered {
+        return 0;
     }
+    effective_max_holdings.saturating_sub(held)
 }
 
 fn position_value_at_open(
@@ -364,9 +403,9 @@ pub fn run_signal_backtest(
                 .next_back()
                 .map(|(_, row)| *row)
             {
-                let limits = state_limits(&state.state, config.max_holdings);
-                effective_max_holdings = limits.0;
-                capital_multiplier = limits.1;
+                let limits = config.state_policy.limits(&state.state, config.max_holdings);
+                effective_max_holdings = limits.max_holdings;
+                capital_multiplier = limits.exposure;
                 state_trajectory.push((decision_date, state.state.as_str().to_string()));
             }
         }
@@ -405,8 +444,8 @@ pub fn run_signal_backtest(
             }
         }
 
-        let slots = effective_max_holdings.saturating_sub(positions.len());
-        if slots > 0 && !drawdown_triggered {
+        let slots = planned_entry_slots(effective_max_holdings, positions.len(), drawdown_triggered);
+        if slots > 0 {
             let mut candidates = decision_signals
                 .into_iter()
                 .filter(|row| {
@@ -552,5 +591,69 @@ pub fn run_signal_backtest(
         },
         trades,
         equity_curve,
+    }
+}
+
+#[cfg(test)]
+mod g3_policy_tests {
+    use super::*;
+    use core_domain::GateProfile;
+
+    #[test]
+    fn default_policy_is_weak() {
+        assert_eq!(BacktestConfig::default().state_policy.profile(), GateProfile::Weak);
+    }
+
+    #[test]
+    fn config_summary_exposes_the_policy() {
+        let mut config = BacktestConfig::default();
+        config.use_strategy_state = true;
+        let summary = format_config_summary(&config);
+        assert!(
+            summary.contains("state_policy=t2-weak"),
+            "summary must make runs distinguishable: {summary}"
+        );
+
+        config.state_policy = StatePolicy::new(GateProfile::Strong);
+        assert!(format_config_summary(&config).contains("state_policy=t3-strong"));
+    }
+
+    #[test]
+    fn config_summary_keeps_legacy_shape_without_state_gating() {
+        let config = BacktestConfig::default();
+        let summary = format_config_summary(&config);
+        assert_eq!(
+            summary,
+            "initial_capital=1000000, max_holdings=4, fee_rate=0.0010, slippage_rate=0.0005"
+        );
+    }
+
+    /// The core G3 invariant: a state downgrade only removes *new entry slots*.
+    /// It must never become an exit trigger for an existing position.
+    #[test]
+    fn downgrade_never_liquidates_existing_positions() {
+        // Three positions held, state downgraded to no-trade (max 1 → 0 free slots).
+        assert_eq!(planned_entry_slots(1, 3, false), 0);
+        // And it stays zero even under the legacy strong profile (max 0).
+        assert_eq!(planned_entry_slots(0, 3, false), 0);
+
+        // Exits are signal-driven only.
+        for label in [SignalLabel::Reduce, SignalLabel::Sell] {
+            assert!(exit_signal(&label), "{label:?} must exit");
+        }
+        for label in [
+            SignalLabel::StrongBuy,
+            SignalLabel::Buy,
+            SignalLabel::Watch,
+            SignalLabel::Hold,
+        ] {
+            assert!(!exit_signal(&label), "{label:?} must not exit");
+        }
+    }
+
+    #[test]
+    fn drawdown_trigger_blocks_new_entries_only() {
+        assert_eq!(planned_entry_slots(3, 0, true), 0);
+        assert_eq!(planned_entry_slots(3, 0, false), 3);
     }
 }

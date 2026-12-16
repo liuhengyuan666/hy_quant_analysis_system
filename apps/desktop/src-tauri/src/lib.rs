@@ -961,7 +961,7 @@ async fn analyze_with_llm(
 
     let context = AppContext::new(StorageConfig::default());
     context
-        .analyze_with_action(&action, report_scope, adversarial_level)
+        .analyze_with_action(&action, report_scope, adversarial_level, None)
         .await
         .map_err(|e| e.to_string())
 }

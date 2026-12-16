@@ -111,31 +111,10 @@ pub fn insert_signal_snapshots(config: &StorageConfig, rows: &[SignalSnapshot]) 
         return Ok(());
     }
     ensure_signal_snapshot_provenance_columns(config)?;
-    let min_date = rows
-        .iter()
-        .map(|row| row.date)
-        .min()
-        .context("missing min signal date")?;
-    let max_date = rows
-        .iter()
-        .map(|row| row.date)
-        .max()
-        .context("missing max signal date")?;
-    let scopes = rows
-        .iter()
-        .map(|row| row.analysis_scope.clone())
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .map(|scope| format!("'{}'", escape_sql_string(&scope)))
-        .collect::<Vec<_>>()
-        .join(",");
-    execute_clickhouse_query(
-        config,
-        &format!(
-            "ALTER TABLE quant.signal_snapshot DELETE WHERE analysis_scope IN ({}) AND date BETWEEN '{}' AND '{}'",
-            scopes, min_date, max_date
-        ),
-    )?;
+    // L0.1b: append-only. Readers collapse to the newest computed_at.
+    let now = chrono::Utc::now();
+    let computed_at_text = now.format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+    let run_id = format!("snap-{}", now.format("%Y%m%d%H%M%S%.3f"));
 
     let payload = rows
         .iter()
@@ -156,6 +135,8 @@ pub fn insert_signal_snapshots(config: &StorageConfig, rows: &[SignalSnapshot]) 
                 "analysis_scope": row.analysis_scope,
                 "regime_basis_scope": row.regime_basis_scope,
                 "explanation": reason_json,
+                "computed_at": computed_at_text,
+                "run_id": run_id,
             }))?)
         })
         .collect::<Result<Vec<_>>>()?
@@ -187,7 +168,7 @@ pub fn insert_signal_snapshots(config: &StorageConfig, rows: &[SignalSnapshot]) 
 
 pub fn fetch_signal_snapshots(config: &StorageConfig) -> Result<Vec<SignalSnapshot>> {
     ensure_signal_snapshot_provenance_columns(config)?;
-    let query = "SELECT date,symbol,final_score,signal_label,analysis_scope,regime_basis_scope,explanation FROM quant.signal_snapshot ORDER BY date,symbol FORMAT JSONEachRow";
+    let query = "SELECT date,symbol,final_score,signal_label,analysis_scope,regime_basis_scope,explanation FROM quant.signal_snapshot ORDER BY date, symbol, computed_at DESC LIMIT 1 BY analysis_scope, date, symbol FORMAT JSONEachRow";
     let url = format!(
         "{}?database={}&query={}",
         config.clickhouse_url,
@@ -225,7 +206,7 @@ pub fn fetch_signal_snapshots_with_scope(
 ) -> Result<Vec<SignalSnapshot>> {
     ensure_signal_snapshot_provenance_columns(config)?;
     let query = format!(
-        "SELECT date,symbol,final_score,signal_label,analysis_scope,regime_basis_scope,explanation FROM quant.signal_snapshot WHERE analysis_scope = '{}' ORDER BY date,symbol FORMAT JSONEachRow",
+        "SELECT date,symbol,final_score,signal_label,analysis_scope,regime_basis_scope,explanation FROM quant.signal_snapshot WHERE analysis_scope = '{}' ORDER BY date, symbol, computed_at DESC LIMIT 1 BY analysis_scope, date, symbol FORMAT JSONEachRow",
         scope.as_str()
     );
     let body = fetch_clickhouse_text(config, &query)?;
@@ -244,7 +225,7 @@ pub fn fetch_signal_snapshots_for_date(
 ) -> Result<Vec<SignalSnapshot>> {
     ensure_signal_snapshot_provenance_columns(config)?;
     let query = format!(
-        "SELECT date,symbol,final_score,signal_label,analysis_scope,regime_basis_scope,explanation FROM quant.signal_snapshot WHERE date = '{}' ORDER BY final_score DESC,symbol FORMAT JSONEachRow",
+        "SELECT date,symbol,final_score,signal_label,analysis_scope,regime_basis_scope,explanation FROM (SELECT * FROM quant.signal_snapshot WHERE date = '{}' ORDER BY computed_at DESC LIMIT 1 BY analysis_scope, date, symbol) AS t ORDER BY final_score DESC,symbol FORMAT JSONEachRow",
         report_date
     );
     let body = fetch_clickhouse_text(config, &query)?;
@@ -264,7 +245,7 @@ pub fn fetch_signal_snapshots_for_date_with_scope(
 ) -> Result<Vec<SignalSnapshot>> {
     ensure_signal_snapshot_provenance_columns(config)?;
     let query = format!(
-        "SELECT date,symbol,final_score,signal_label,analysis_scope,regime_basis_scope,explanation FROM quant.signal_snapshot WHERE date = '{}' AND analysis_scope = '{}' ORDER BY final_score DESC,symbol FORMAT JSONEachRow",
+        "SELECT date,symbol,final_score,signal_label,analysis_scope,regime_basis_scope,explanation FROM (SELECT * FROM quant.signal_snapshot WHERE date = '{}' AND analysis_scope = '{}' ORDER BY computed_at DESC LIMIT 1 BY analysis_scope, date, symbol) AS t ORDER BY final_score DESC,symbol FORMAT JSONEachRow",
         report_date,
         scope.as_str()
     );
@@ -286,7 +267,7 @@ pub fn fetch_signal_snapshots_for_range_with_scope(
 ) -> Result<Vec<SignalSnapshot>> {
     ensure_signal_snapshot_provenance_columns(config)?;
     let query = format!(
-        "SELECT date,symbol,final_score,signal_label,analysis_scope,regime_basis_scope,explanation FROM quant.signal_snapshot WHERE date BETWEEN '{}' AND '{}' AND analysis_scope = '{}' ORDER BY date, final_score DESC, symbol FORMAT JSONEachRow",
+        "SELECT date,symbol,final_score,signal_label,analysis_scope,regime_basis_scope,explanation FROM (SELECT * FROM quant.signal_snapshot WHERE date BETWEEN '{}' AND '{}' AND analysis_scope = '{}' ORDER BY computed_at DESC LIMIT 1 BY analysis_scope, date, symbol) AS t ORDER BY date, final_score DESC, symbol FORMAT JSONEachRow",
         from,
         to,
         scope.as_str()
@@ -309,7 +290,7 @@ pub fn fetch_signal_snapshot_for_symbol(
 ) -> Result<Option<SignalSnapshot>> {
     ensure_signal_snapshot_provenance_columns(config)?;
     let query = format!(
-        "SELECT date,symbol,final_score,signal_label,analysis_scope,regime_basis_scope,explanation FROM quant.signal_snapshot WHERE date = '{}' AND symbol = '{}' AND analysis_scope = '{}' LIMIT 1 FORMAT JSONEachRow",
+        "SELECT date,symbol,final_score,signal_label,analysis_scope,regime_basis_scope,explanation FROM quant.signal_snapshot WHERE date = '{}' AND symbol = '{}' AND analysis_scope = '{}' ORDER BY computed_at DESC LIMIT 1 FORMAT JSONEachRow",
         date,
         escape_sql_string(symbol),
         scope.as_str()

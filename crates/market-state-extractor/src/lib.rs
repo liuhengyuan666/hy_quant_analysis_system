@@ -85,18 +85,6 @@ pub struct VolatilityObservation {
 }
 
 // ------------------------------------------------------------------
-// Breadth Dimension (Optional — never faked)
-// ------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct BreadthObservation {
-    /// Participation rate: % of constituents above key MA (0-100)
-    pub participation_rate: f64,
-    /// Expansion rate: breadth trend direction and strength (0-100)
-    pub expansion_rate: f64,
-}
-
-// ------------------------------------------------------------------
 // Market State Observation (top-level)
 // ------------------------------------------------------------------
 
@@ -107,9 +95,6 @@ pub struct MarketStateObservation {
     pub trend: TrendObservation,
     pub liquidity: LiquidityObservation,
     pub volatility: VolatilityObservation,
-    /// Breadth is Optional — never synthesize from single-index data.
-    /// It requires multi-constituent universe to compute meaningfully.
-    pub breadth: Option<BreadthObservation>,
     /// Current drawdown from recent high (%)
     pub drawdown_pct: f64,
 }
@@ -208,7 +193,6 @@ pub fn extract_market_state_observations_with_method(
             trend,
             liquidity,
             volatility,
-            breadth: None, // Intentionally None — breadth requires multi-constituent data
             drawdown_pct,
         });
     }
@@ -661,25 +645,11 @@ pub fn build_market_state_observations(
             trend,
             liquidity,
             volatility,
-            breadth: None,
             drawdown_pct,
         });
     }
 
     observations
-}
-
-// ------------------------------------------------------------------
-// Breadth injection (to be called by upstream when multi-constituent data is available)
-// ------------------------------------------------------------------
-
-impl MarketStateObservation {
-    /// Attach breadth observation if multi-constituent data is available.
-    /// This is the ONLY way breadth should ever be populated.
-    pub fn with_breadth(mut self, breadth: BreadthObservation) -> Self {
-        self.breadth = Some(breadth);
-        self
-    }
 }
 
 // ============================================================
@@ -745,7 +715,6 @@ mod tests {
         assert!(matches!(last.trend.medium_term, TrendDirection::Uptrend | TrendDirection::StrongUptrend));
         assert!(last.trend.momentum_strength > 50.0);
         assert!(last.trend.trend_consistency > 70.0);
-        assert_eq!(last.breadth, None); // Always None until injected
     }
 
     #[test]

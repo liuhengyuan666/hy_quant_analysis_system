@@ -23,6 +23,12 @@ impl From<ReportScopeArg> for app_service::ReportScope {
     }
 }
 
+fn parse_state_policy(value: &str) -> Result<core_domain::StatePolicy, String> {
+    core_domain::GateProfile::from_name(value)
+        .map(core_domain::StatePolicy::new)
+        .ok_or_else(|| format!("unknown state policy '{value}'; expected one of: t1, t2, t3"))
+}
+
 #[derive(Debug, Subcommand)]
 enum ResearchCommand {
     /// SRD (Signal-Regime Divergence): observation tool
@@ -176,15 +182,37 @@ enum Command {
     MarketRefresh {
         #[arg(long)]
         to: Option<NaiveDate>,
+        /// Bypass the 15:10 intraday guard (writes partial EOD data)
+        #[arg(long, default_value_t = false)]
+        force: bool,
         #[arg(long, value_enum, default_value_t = ReportScopeArg::Global)]
         scope: ReportScopeArg,
         #[arg(long, default_value_t = true)]
         run_backtests: bool,
+        /// Replace already-published regime / environment / strategy verdicts.
+        ///
+        /// Off by default: a routine refresh only decides dates it has never
+        /// decided before, so yesterday's report stays reproducible. Every
+        /// overwritten verdict is printed as `[revision] ...` so the change is
+        /// attributable rather than silent.
+        #[arg(long, default_value_t = false)]
+        recompute_history: bool,
     },
     /// One-stop daily analysis: Integrity Gate → Research Evidence → Strategy Scores → Risk → Portfolio Action
     DailyAnalysis {
         #[arg(long, value_enum, default_value_t = ReportScopeArg::Global)]
         scope: ReportScopeArg,
+        /// Append the L4 one-page scenario pack (state + constraints + rows)
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        markdown: bool,
+    },
+    /// L4 focus-symbol scenario pack (markdown)
+    FocusScenarios {
+        #[arg(long, value_enum, default_value_t = ReportScopeArg::Cn)]
+        scope: ReportScopeArg,
+        /// Emit the markdown block instead of JSON (default: markdown)
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        markdown: bool,
     },
     /// Export daily report
     DailyReport {
@@ -216,6 +244,43 @@ enum Command {
     PortfolioDecision {
         #[arg(long, value_enum, default_value_t = ReportScopeArg::Global)]
         scope: ReportScopeArg,
+    },
+    /// 14:30 discipline check: read-only live quote vs the frozen L4 script.
+    ///
+    /// Never refreshes, never writes. Prints one verdict line plus any trigger.
+    /// Exits non-zero when the quote feed is unusable, so a broken feed can
+    /// never be read as "no trigger today".
+    IntradayCheck {
+        #[arg(long, value_enum, default_value_t = ReportScopeArg::Global)]
+        scope: ReportScopeArg,
+        /// Write the dated artifact here (created if missing).
+        ///
+        /// The program writes it, not the caller: a scheduler on a Chinese
+        /// Windows would otherwise decode this process's UTF-8 stdout with the
+        /// OEM code page and file a mojibake log.
+        #[arg(long)]
+        log_dir: Option<std::path::PathBuf>,
+    },
+    /// Resident pre-close session: wait until --at (Shanghai), then run the
+    /// same read-only intraday check and write the same artifact.
+    ///
+    /// Launched detached at 14:00 by `scripts/intraday-launch.ps1`; the timer
+    /// lives in the program so the launcher's automation turn can end at 14:00
+    /// without keeping a process attached to it. Exits with the same contract
+    /// codes as `intraday-check` (recorded in `session.log`).
+    IntradaySession {
+        #[arg(long, value_enum, default_value_t = ReportScopeArg::Global)]
+        scope: ReportScopeArg,
+        /// Shanghai trigger time, HH:MM or HH:MM:SS (default 14:30)
+        #[arg(long, default_value = "14:30")]
+        at: String,
+        #[arg(long)]
+        log_dir: Option<std::path::PathBuf>,
+        /// Window bounds in minutes of day; overridden only by tests.
+        #[arg(long, default_value_t = 14 * 60 + 20, hide = true)]
+        window_start_minute: u32,
+        #[arg(long, default_value_t = 15 * 60 + 5, hide = true)]
+        window_end_minute: u32,
     },
     /// Check provider health and data completeness
     DataHealth,
@@ -255,6 +320,9 @@ enum Command {
         action: String,
         #[arg(long, value_parser = ["full", "standard", "compact", "none"], help = "Override shared adversarial background inject level for this call")]
         adversarial: Option<String>,
+        /// Override thinking mode for this call only: on | off
+        #[arg(long, value_parser = ["on", "off"])]
+        thinking: Option<String>,
     },
 
     // ── Advanced research (visible in --help) ─────────────────────────
@@ -320,7 +388,7 @@ enum Command {
     RunBacktest {
         #[arg(long, default_value_t = 1000000.0)]
         initial_capital: f64,
-        #[arg(long, default_value_t = 3)]
+        #[arg(long, default_value_t = core_domain::DEFAULT_MAX_HOLDINGS)]
         max_holdings: usize,
         #[arg(long, default_value_t = 0.001)]
         fee_rate: f64,
@@ -330,8 +398,18 @@ enum Command {
         scope: ReportScopeArg,
         #[arg(long, default_value_t = false)]
         use_state_sizing: bool,
+        /// Execution policy when state sizing is enabled: t1 (no gate),
+        /// t2 (weak, default), t3 (legacy strong清仓式).
+        #[arg(long, default_value = "t2", value_parser = parse_state_policy)]
+        state_policy: core_domain::StatePolicy,
         #[arg(long)]
         max_drawdown: Option<f64>,
+        /// Inclusive start of the measurement window (default: full history).
+        #[arg(long)]
+        from: Option<NaiveDate>,
+        /// Inclusive end of the measurement window (default: latest).
+        #[arg(long)]
+        to: Option<NaiveDate>,
     },
     /// Sync and export in one step
     #[command(hide = true)]
@@ -363,6 +441,8 @@ enum Command {
         from: NaiveDate,
         #[arg(long)]
         to: NaiveDate,
+        #[arg(long, default_value_t = false)]
+        recompute_history: bool,
     },
     #[command(hide = true)]
     ComputeRotation,
@@ -419,13 +499,68 @@ fn main() -> Result<()> {
         Command::SeedUniverse => commands::config::handle_seed_universe(&context)?,
 
         // Daily pipeline
-        Command::MarketRefresh { to, scope, run_backtests } => commands::pipeline::handle_refresh_all(&context, to, scope, run_backtests, cli.quiet)?,
-        Command::DailyAnalysis { scope } => commands::pipeline::handle_daily_analysis(&context, scope, cli.quiet)?,
+        Command::MarketRefresh {
+            to,
+            scope,
+            run_backtests,
+            force,
+            recompute_history,
+        } => {
+            use chrono::{Datelike, Local, NaiveTime};
+            let now = Local::now();
+            let weekday = now.weekday().num_days_from_monday() < 5;
+            let cutoff = NaiveTime::from_hms_opt(15, 10, 0).expect("valid cutoff");
+            // The guard exists to stop *partial same-day* rows from being
+            // written. When the caller pins `--to` to a date that has already
+            // closed, nothing partial can be produced, so the guard must not
+            // block a legitimate back-fill of the previous session.
+            let target_already_closed = to.map(|t| t < now.date_naive()).unwrap_or(false);
+            if !force && weekday && now.time() < cutoff && !target_already_closed {
+                anyhow::bail!(
+                    "market-refresh 在交易日 15:10 前会写入残缺日线（实测 14:50 仅 3/31 标的）；\
+                     补已收盘交易日请用 --to <日期>；确认要跑当天请加 --force"
+                );
+            }
+            commands::pipeline::handle_refresh_all(
+                &context,
+                to,
+                scope,
+                run_backtests,
+                recompute_history,
+                cli.quiet,
+            )?
+        }
+        Command::DailyAnalysis { scope, markdown } => {
+            commands::pipeline::handle_daily_analysis(&context, scope, cli.quiet)?;
+            if markdown {
+                println!("{}", context.focus_scenarios_markdown(scope.into())?);
+            }
+        }
+        Command::FocusScenarios { scope, .. } => {
+            println!("{}", context.focus_scenarios_markdown(scope.into())?)
+        }
         Command::DailyReport { date, scope, concise } => commands::dashboard::handle_export_report(&context, date, scope, concise)?,
 
         // Deep analysis
         Command::StrategyPerspectives { symbol, date, scope, mode, scenario } => commands::research::handle_strategy_perspectives(&context, symbol, date, scope, mode, scenario)?,
         Command::PortfolioDecision { scope } => commands::execution::handle_portfolio_decision(&context, scope.into())?,
+        Command::IntradayCheck { scope, log_dir } => {
+            commands::intraday::handle_intraday_check(&context, scope.into(), log_dir)?
+        }
+        Command::IntradaySession {
+            scope,
+            at,
+            log_dir,
+            window_start_minute,
+            window_end_minute,
+        } => commands::intraday::handle_intraday_session(
+            &context,
+            scope.into(),
+            &at,
+            log_dir,
+            window_start_minute,
+            window_end_minute,
+        )?,
         Command::DataHealth => commands::diagnostics::handle_data_health(&context)?,
 
         // Evidence & validation
@@ -434,7 +569,7 @@ fn main() -> Result<()> {
         Command::HistoricalReplay { scope, from, to, output_dir } => commands::research::handle_historical_replay(&context, scope, from, to, output_dir)?,
 
         // LLM
-        Command::LlmAnalyze { scope, action, adversarial } => commands::llm::handle_llm_analyze(&context, scope, action, adversarial, cli.quiet)?,
+        Command::LlmAnalyze { scope, action, adversarial, thinking } => commands::llm::handle_llm_analyze(&context, scope, action, adversarial, thinking, cli.quiet)?,
 
         // Research subcommands
         Command::Research(cmd) => match cmd {
@@ -476,15 +611,15 @@ fn main() -> Result<()> {
         Command::RotationRanking { date, scope } => commands::audit::handle_rotation_ranking(&context, date, scope)?,
         Command::DashboardSnapshot { date, scope } => commands::dashboard::handle_dashboard_snapshot(&context, date, scope)?,
         Command::DashboardDates { scope } => commands::dashboard::handle_dashboard_dates(&context, scope)?,
-        Command::RunBacktest { initial_capital, max_holdings, fee_rate, slippage_rate, scope, use_state_sizing, max_drawdown } => {
-            commands::backtest::handle_run_backtest(&context, initial_capital, max_holdings, fee_rate, slippage_rate, scope, use_state_sizing, max_drawdown)?
+        Command::RunBacktest { initial_capital, max_holdings, fee_rate, slippage_rate, scope, use_state_sizing, state_policy, max_drawdown, from, to } => {
+            commands::backtest::handle_run_backtest(&context, initial_capital, max_holdings, fee_rate, slippage_rate, scope, use_state_sizing, state_policy, max_drawdown, from, to)?
         }
         Command::SyncAndExport { date, scope, to, run_backtests } => commands::dashboard::handle_sync_and_export(&context, date, scope, to, run_backtests, cli.quiet)?,
 
         // Config
         Command::IngestDaily { from, to } => commands::pipeline::handle_ingest_daily(&context, from, to, cli.quiet)?,
         Command::ComputeIndicators => commands::pipeline::handle_compute_indicators(&context, cli.quiet)?,
-        Command::ComputeMacro { from, to } => commands::pipeline::handle_compute_macro(&context, from, to, cli.quiet)?,
+        Command::ComputeMacro { from, to, recompute_history } => commands::pipeline::handle_compute_macro(&context, from, to, recompute_history, cli.quiet)?,
         Command::ComputeRotation => commands::pipeline::handle_compute_rotation(&context, cli.quiet)?,
         Command::ComputeStrategyPreferences => commands::pipeline::handle_compute_strategy_preferences(&context, cli.quiet)?,
         Command::ComputeSignals => commands::pipeline::handle_compute_signals(&context, cli.quiet)?,

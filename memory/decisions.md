@@ -1062,3 +1062,114 @@ The longitudinal report-versus-market audit verified point-in-time leakage in hi
 Continue Shadow Production observation while entering an additive Evidence Infrastructure strengthening program. First repair historical as-of correctness and replay window determinism; then extend the existing WorkspaceManager metadata with backward-compatible factual provenance; then add pure path metrics and derived episode projections over existing records. Do not persist synthetic episode IDs, add Evidence Score/Weight, change Signal/State thresholds, wire PortfolioConfig into engines, persist TASK-222 execution records before gates, or allow LLM output to create/modify decisions. Portfolio-aware evidence and conditional LLM explanation remain downstream and explanation-only.
 
 **Tags:** rv1, evidence-infrastructure, historical-provenance, as-of, episode-evaluation, path-metrics, observation
+
+## ADR-118: Intraday Check is Read-Only, and Its Exit Code is a Contract
+
+**Status:** Accepted
+
+### Context
+State-machine jitter (490 switches over 1,759 decision days) costs the user nothing in practice: DeRisk never force-sells and the P0 step lock caps adds. The daily damage happens elsewhere — 14:20–14:50, when the user wants to act and invents a reason. `analyze_preclose` is a candidate-scanning pipeline wired into refresh paths; too heavy and too side-effectful to run as a mid-session interrupt.
+
+### Decision
+A separate read-only checker (`quant-cli intraday-check`, `app_service::intraday`), with three boundaries enforced in code rather than in prose:
+
+1. **Read-only.** Only `portfolio.toml`, the frozen nightly `signal_snapshot` labels and one batched quote request. Never `market-refresh`, never a ClickHouse write, so a mid-session run cannot inject a half-built bar.
+2. **Two checks, no re-scoring.** Core holdings against the tranche unlock line (`pnl_anchor_pct − 8pp`) and the −15% thesis re-check; trend holdings against the 15/25/40 ladder, turn-to-profit, the −25% deep-loss line, plus any standing `SELL`/`REDUCE`. Estimated P&L *compounds* today's move onto the fund's own holding return — never summed, never derived from fund cost basis versus index points.
+3. **No silent degradation.** Any quote failure, missing symbol, suspended price (0) or non-today venue timestamp aborts; the tool never reports a verdict it could not compute.
+
+Later refinement (this ADR's second half): the exit code became a four-way contract — 0 clean / 3 triggered / 2 unverified / 4 not applicable — because a scheduler can only read numbers. Non-trading days are a typed `NotApplicable` error decided by `TradingCalendar` **before** the quote request; previously a Saturday emitted "行情未就绪 … 非交易日或尚未开盘", i.e. it read as an outage, and 100+ false outages a year is how a gate stops being read.
+
+**Tags:** rv2, intraday, discipline, read-only, exit-code-contract, l4
+
+## ADR-119: The Schedule Lives in the OS, Not in the Binary
+
+**Status:** Accepted
+
+### Context
+ADR-118 left the check manual. The gap is not judgement but attendance: at 14:35 the person who needs the verdict is also the one least likely to go looking for it. Two ways to close it — a timer inside the Rust binary, or a scheduler outside it.
+
+### Decision
+Judgement stays in `quant-cli intraday-check`; timing goes to the OS scheduler (Windows Task Scheduler, Mon–Fri 14:35, `scripts/install-intraday-task.ps1`, wrapper `scripts/intraday-check.ps1`). A read-only gate has no business owning a timer: sleep/wake, timezone, crash restart and missed-run catch-up are already solved outside, and a resident loop would turn the exit code — the only machine-readable fact this tool produces — into yet another log line.
+
+Boundary split: the binary decides *whether a verdict is possible* (calendar, feed freshness); the wrapper decides *whether this run is in the window* (14:20–15:05), so a machine that wakes at 20:00 records "missed window" instead of printing a verdict that can no longer be executed. The wrapper hands the scheduler 0 for clean/not-applicable, 3 for triggered, 2 for unverified — and never merges those three into one non-zero code.
+
+The program also writes its own artifact (`--log-dir`: `<date>.txt`, `latest.txt`, and the wrapper's `run.log`), because letting Windows PowerShell decode the child's UTF-8 stdout files mojibake permanently (see the trap entry).
+
+14:35 rather than 14:30: the round minute is the crowded one and the quote has only just ticked; 14:35 leaves 22 minutes before the 14:57 call auction — enough to act, enough to cool down.
+
+**Tags:** rv2, intraday, scheduling, boundary-split, no-silent-skip
+
+## ADR-120: The Phone Relay Forwards, It Does Not Interpret
+
+**Status:** Accepted
+
+### Context
+ADR-119 put the 14:35 verdict on the desktop. The remaining gap is attendance of a different kind: between 14:35 and the moment the user actually sits down there is nothing, and a phone message is the only thing that closes it. But a phone message is also the easiest place to re-introduce everything ADR-118 spent effort removing — a *summary* of a verdict that is already its own first line, or, worse, a confident sentence about yesterday's file.
+
+Two failure modes were explicit design targets:
+
+1. **Stale relay.** `latest.txt` means "last thing that ran", not "today". If the 14:35 task never fired (laptop asleep, task disabled, binary missing), it still holds *yesterday's* "no trigger, do nothing" — and a relay reading it reports calm on a day nothing was checked.
+2. **Helpful relay.** An agent asked to "forward this" will add a sentence of its own: an explanation, a recommendation, a cheerful summary. That sentence is not the gate's output and must never be mistaken for it.
+
+### Decision
+Split text from transport. `scripts/intraday-forward.ps1` decides *the text*; the 14:37 automation only carries it, with "paste the file verbatim" as its whole instruction (no analysis, no explanation, no advice, no timestamp, no emoji, no re-wrapping).
+
+The script reads `reports/intraday/<today>.txt` and never `latest.txt`, and validates the artifact's own header date **and** time: a 09:10 artifact is today's but not the 14:35 snapshot, so anything stamped before 14:20 counts as "not produced". Layered text by the CLI's exit code:
+
+- 0 → the verdict line alone (one line, nothing else);
+- 3 → verdict plus the hit list, because "有触发" without *which* position sends the user back to the desktop;
+- 2 → verdict plus the failure text;
+- 4 → one "休市" line, deliberately not silence: silence has to keep meaning "the task did not run";
+- missing/unparseable/mismatched-date artifact → "今日 14:35 未产出盘中检查结果（未校验）".
+
+The message is written to `reports/intraday/forward-<date>.txt` in UTF-8 while the console emits one ASCII status line — same reason as ADR-119: PS 5.1 decodes redirected stdout with OEM 936.
+
+14:37, not 14:36: two minutes absorbs a slow quote fetch, and it still leaves 20 minutes before the 14:57 call auction.
+
+**Tags:** rv2, intraday, relay, no-stale-artifact, no-model-interpretation, exit-code-contract
+
+## ADR-121: Delivery Uses One-Time Automations; the Relay Renews Itself, a 14:00 Preflight Guards the Delivery Leg
+
+**Status:** Accepted
+
+### Context
+ADR-120 split text from transport. A live pair of runs (2026-12-14/15) showed the transport itself is not punctual: WorkBuddy's `LocalAutomationScheduler` delays **recurring** automations during peak hours (`xn=[8,9,10,14]`): `dispatchAt = nextRunAt + floor(fnv1a("<id>:<nextRunAt>")/2^32 × 20min)` (`Sn=12e5`; non-peak `Cn=3e4`). Observed: 12-14 delay 356,646 ms (dispatched 14:43:18), 12-15 delay 1,111,849 ms (dispatched 14:55:59, finished 14:56:23 — past the useful window). In `app.asar` 5.13.1 the jitter is skipped when `schedule.type === 'once'` (or when `execution.modelId` starts with `custom-local:`, which ours does not). Verified live 2026-12-15 23:37:00: a once automation dispatched at 23:37:02 with `jitterMs=0`, finished 23:37:08, and `conversation-sync/notify/push` fired at 23:37:18.
+
+A one-time automation is consumed by firing, which creates two new questions: who arms the next one, and what happens when that fails silently. Rejected alternatives: a 14:00 start that sleeps 35 minutes inside the program (a resident wait adds sleep/wake and lifetime failure modes while the OS trigger is already exact — 14:35:00 on both live runs), and a direct push channel (needs a token from the user; kept as Plan A).
+
+### Decision
+1. The phone relay is **one one-time automation per trading day at 14:37**, named `盘中校验手机转发 14:37 · <date>`, armed 10 trading days ahead (2026-12-16 … 12-29 at time of writing). The weekly recurring one stays PAUSED as reference only — re-enabling it duplicates pushes.
+2. Each run renews the window silently before its final reply: `scripts/intraday-arm-days.ps1 -Count 10` lists the next trading days (weekday minus `cn_holidays.json`; exits 2 if the table does not cover the year), the agent lists automations, and creates missing ones at 14:37 with the prompt read verbatim from `scripts/intraday-forward-prompt.md` (the repo file is the only source of truth; prompts are never paraphrased day to day). Renewal from an automated run was verified live: a throwaway once automation fired, called `automation_update` list/create, and produced its successor row.
+3. A **14:00 preflight** (`HY-Quant-IntradayPreflight` → `scripts/intraday-preflight.ps1`, installer `scripts/install-intraday-preflight-task.ps1`) runs for seconds, not 35 minutes. It repairs only what is outside the app — starts WorkBuddy if it is down — and reports: binary missing/stale vs sources, calendar not covering the year, today's 14:37 once missing/duplicated, the old recurring still ACTIVE, or one `holiday` line. One ASCII line per run to `reports/intraday/preflight.log`; exit 2 on issues. DB check is read-only (`scripts/intraday-relay-coverage.py`).
+4. Nothing new lives in the binary: 14:35 stays OS-scheduled, 判定在程序、定时在系统 (ADR-117) unchanged.
+
+### Consequences
+- Delivery is punctual to the tick (~2–5 s) instead of 0–20 min late, with no push token.
+- New single point of failure: a broken renewal chain (e.g. app down > 10 days) leaves no armed task and therefore a silent day. The preflight logs `relay-not-armed` but cannot create automations; recovery is manual. After any WorkBuddy update re-read `app.asar` and rerun the once test.
+- If the machine is asleep at 14:37 the once fires on wake (24 h missed window); `intraday-forward.ps1` still checks the artifact header date/time, so the message is never yesterday's.
+- Plan A (script + direct push from Task Scheduler, no WorkBuddy, no LLM) remains the only design that removes both the scheduler and the agent; revisit if a token appears.
+
+**Tags:** rv2, intraday, scheduling, once-automation, jitter, self-renewal, preflight
+
+## ADR-122: The Pre-Close Timer Lives in a Resident Session; WorkBuddy Launches It at 14:00, the 14:35 OS Task Is Only Fallback
+
+**Status:** Accepted
+
+### Context
+Supersedes ADR-121 item 3 and the "14:35 stays OS-scheduled, nothing new in the binary" part of item 4. ADR-121 put the 14:37 relay on one-time automations (zero jitter) but kept the 14:35 check on the OS task and added a 14:00 preflight. The operator then clarified the intended architecture: WorkBuddy at 14:00 launches the quant program body, and the program's own timer fires the pre-close analysis at 14:30 - not a 14:00 preflight that exits. ADR-121 had rejected a resident wait for sleep/wake risk, but the launcher leg is a WorkBuddy agent turn that must end; something has to stay alive between 14:00 and 14:30, and the operator chose the program.
+
+### Decision
+1. New CLI `intraday-session` (default `--at 14:30`, Shanghai; hidden `--window-start-minute` / `--window-end-minute` overrides for tests only, default 14:20-15:05). Calendar gate first: a non-trading day writes the same `not-applicable` artifact and exits 4 without waiting. Otherwise it sleeps in 15 s slices re-reading the wall clock, then calls the same `perform_check` as `intraday-check` (extracted so verdict string and exit code still derive from one source). It writes the same `<date>.txt` / `latest.txt` plus `session.log` (`armed / fire / done | code=... verdict=...`, or `missed-window / not-applicable / error`).
+2. `scripts/intraday-launch.ps1` (UTF-8 BOM): calendar + binary check, then `Start-Process -WindowStyle Hidden -PassThru` detached `quant-cli.exe intraday-session --at 14:30`, returning at once with one ASCII line (`ok: launched pid=... at=14:30`, `holiday`, `calendar-expired`, `binary-missing`). No stream redirection: avoids the PS 5.1 redirected-stdout OEM 936 mojibake and the env-dictionary collision (`HTTPS_PROXY` vs `https_proxy`). Verified live 2026-12-16 08:02:44: launcher returned in 433 ms, the detached child survived the tool call ending, fired at 08:03:34 with `late_ms=0`, wrote an `exit 2` unverified artifact (pre-market quotes dated yesterday, correctly 未校验 not 无触发) and `session.log`.
+3. New WorkBuddy once automations `盘中校验程序启动 14:00 · <date>` at 14:00, armed for 2026-12-16..12-29 (10 rows), prompt verbatim from `scripts/intraday-session-prompt.md`. Each run renews the next 10 trading days for BOTH kinds (14:00 launch and 14:37 relay) via `scripts/intraday-arm-days.ps1 -IncludeFrom -Count 10` (new `-IncludeFrom` switch). Today's first row only repairs today's 14:37 relay and never creates a second 14:00 launcher. The 14:37 relay prompt file is unchanged so the existing 10 relay rows remain verbatim.
+4. `scripts/intraday-check.ps1` (14:35 OS task `HY-Quant-IntradayCheck`, unchanged registration) is now the fallback: it parses today's artifact header; if a complete verdict (`exit 0` or `exit 3`) is already stamped inside the window, it records `code=N/skip-fresh-session` in `run.log` and exits with that code without overwriting. `exit 2` is deliberately not fresh: retrying a failed feed read at 14:35 is what the fallback is for. Outside the window it still only writes the skip note.
+5. `scripts/intraday-forward.ps1` also rejects an artifact stamped after 15:05: an after-close reading is not an actionable in-session snapshot.
+6. The unregistered preflight files (`scripts/intraday-preflight.ps1`, `scripts/intraday-relay-coverage.py`, `scripts/install-intraday-preflight-task.ps1`) are removed: the operator's 14:00 leg is the launcher, not a preflight.
+
+### Consequences
+- Chain: WorkBuddy once 14:00 (zero jitter) -> detached session fires 14:30 -> OS 14:35 skips if complete / retries if unverified or missing -> WorkBuddy once 14:37 forwards. Two trigger paths, one verdict per day.
+- Every WorkBuddy automation pushes its final reply to the phone, so the 14:00 launcher adds a daily `盘中校验程序已启动，14:30 自动校验` notification before the 14:37 verdict (two pushes/day). If unwanted, move the 14:00 launch to the OS scheduler (run `intraday-launch.ps1` from Task Scheduler at 14:00) and delete the 14:00 automation class.
+- Suspend across 15:05 logs `missed-window` and leaves any artifact alone; a process killed between 14:00 and 14:30 leaves `armed` without `done` and the 14:35 fallback still checks.
+- The 10-trading-day renewal chain remains the single point of failure for the 14:37 push; Plan A (direct push channel, no WorkBuddy/agent) remains the terminal fix when a token exists.
+
+**Tags:** rv2, intraday, resident-session, internal-timer, fallback, once-automation, launch

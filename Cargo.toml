@@ -36,7 +36,7 @@ authors = ["OpenCode"]
 
 [workspace.dependencies]
 anyhow = "1"
-async-openai = { version = "0.34", default-features = false, features = ["chat-completion", "native-tls"] }
+async-openai = { version = "0.34", default-features = false, features = ["chat-completion", "native-tls", "byot"] }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 clickhouse = { version = "0.13", default-features = false }

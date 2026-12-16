@@ -321,7 +321,7 @@ mod tests {
         let record = make_record();
         let text = formatter.format_explain(&record);
         assert!(text.contains("000001"));
-        assert!(text.contains("BuyNow"));
+        assert!(text.contains("Increase"));
         assert!(text.contains("Hit"));
     }
 

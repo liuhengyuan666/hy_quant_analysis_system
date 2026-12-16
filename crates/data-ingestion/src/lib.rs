@@ -44,7 +44,7 @@ fn http_client() -> &'static Session {
 
 fn fetch_text_via_curl(url: &str) -> Result<String> {
     let output = Command::new("curl.exe")
-        .args(["-L", "-s", "--noproxy", "*", url])
+        .args(["-L", "-s", "--max-time", "30", "--noproxy", "*", url])
         .output()?;
     if !output.status.success() {
         anyhow::bail!(
@@ -65,7 +65,7 @@ fn fetch_text_with_fallback(
     accept_header: Option<&str>,
     referer: Option<&str>,
 ) -> Result<(String, String)> {
-    let mut request = http_client().get(url);
+    let mut request = http_client().get(url).timeout(std::time::Duration::from_secs(30));
     if let Some(accept) = accept_header {
         request = request.header("Accept", accept);
     }
@@ -207,8 +207,11 @@ struct TencentResponse {
 
 #[derive(Debug, Deserialize)]
 struct TencentSymbolData {
-    day: Option<Vec<Vec<String>>>,
-    qfqday: Option<Vec<Vec<String>>>,
+    // newfqkline rows mix strings with an inline `{}` placeholder object
+    // (e.g. [date, open, close, high, low, volume, {}, ...]), so rows are
+    // decoded as generic JSON values and normalized to strings below.
+    day: Option<Vec<Vec<serde_json::Value>>>,
+    qfqday: Option<Vec<Vec<serde_json::Value>>>,
 }
 
 fn parse_eastmoney_kline(symbol: &str, line: &str) -> Result<DailyBar> {
@@ -272,15 +275,21 @@ pub fn fetch_tencent_daily_bars(
         let lookback_days = (page_size as i64 * 3) / 2;
         let current_start = from.max(current_end - chrono::Duration::days(lookback_days));
 
+        // 2026-12-08: `web.ifzq.gtimg.cn/appstock/app/fqkline/get` started
+        // returning HTTP 501 (Tencent WAF block page) for every symbol, which
+        // silently emptied the daily-bar refresh. `proxy.finance.qq.com/
+        // ifzqgtimg/appstock/app/newfqkline/get` serves the same qfq series
+        // (verified value-for-value against stored 12-03/04/07 bars) and the
+        // parser below already accepts either `qfqday` or `day`.
         let url = format!(
-            "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?_var=&param={tencent_symbol},day,{},{},{},{}",
+            "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get?param={tencent_symbol},day,{},{},{},{}",
             current_start.format("%Y-%m-%d"),
             current_end.format("%Y-%m-%d"),
             page_size,
             CANONICAL_DAILY_ADJUSTMENT.tencent_param()
         );
 
-        let response = http_client().get(url).send()?;
+        let response = http_client().get(url).timeout(std::time::Duration::from_secs(30)).send()?;
         if !response.is_success() {
             anyhow::bail!("Tencent fetch failed: {}", response.status());
         }
@@ -295,18 +304,29 @@ pub fn fetch_tencent_daily_bars(
             break;
         }
 
+        // newfqkline mixes strings with an inline `{}` placeholder; normalize
+        // each cell to a string, mapping non-scalar placeholders to empty so
+        // downstream parsing keeps its previous behaviour (turnover stays
+        // NULL exactly as it did with the 6-column legacy payload).
+        let cell = |value: &serde_json::Value| -> String {
+            match value {
+                serde_json::Value::String(text) => text.clone(),
+                serde_json::Value::Number(number) => number.to_string(),
+                _ => String::new(),
+            }
+        };
         let page_bars: Vec<DailyBar> = rows.into_iter()
             .filter(|row| row.len() >= 6)
             .map(|row| {
                 normalize_daily_bar(DailyBar {
-                    date: NaiveDate::parse_from_str(&row[0], "%Y-%m-%d")?,
+                    date: NaiveDate::parse_from_str(&cell(&row[0]), "%Y-%m-%d")?,
                     symbol: symbol.to_string(),
-                    open: row[1].parse()?,
-                    close: row[2].parse()?,
-                    high: row[3].parse()?,
-                    low: row[4].parse()?,
-                    volume: row[5].parse()?,
-                    turnover: row.get(6).and_then(|v| v.parse().ok()),
+                    open: cell(&row[1]).parse()?,
+                    close: cell(&row[2]).parse()?,
+                    high: cell(&row[3]).parse()?,
+                    low: cell(&row[4]).parse()?,
+                    volume: cell(&row[5]).parse()?,
+                    turnover: row.get(6).and_then(|v| cell(v).parse().ok()),
                 })
             })
             .collect::<Result<Vec<_>>>()?;

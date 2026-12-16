@@ -10,10 +10,10 @@
 [llm]
 # LLM API 基础 URL
 # 支持 OpenAI、DeepSeek、本地模型等 OpenAI-compatible API
-base_url = "https://api.openai.com/v1"
+base_url = "https://api.deepseek.com"
 
 # 模型名称
-model = "gpt-4o-mini"
+model = "deepseek-flash"
 
 # 请求超时时间（秒）
 timeout_secs = 60
@@ -103,7 +103,7 @@ max_tokens = 4096
 # ============================================================
 
 # OpenAI
-# base_url = "https://api.openai.com/v1"
+# base_url = "https://api.deepseek.com"
 # model = "gpt-4o"
 # api_key = "${OPENAI_API_KEY}"
 

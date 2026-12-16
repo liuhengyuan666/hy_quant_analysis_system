@@ -30,11 +30,11 @@ pub fn handle_set_llm_api_key(context: &AppContext, key: String) -> Result<()> {
     Ok(())
 }
 
-pub fn handle_llm_analyze(context: &AppContext, scope: ReportScopeArg, action: String, adversarial: Option<String>, quiet: bool) -> Result<()> {
-    handle_analyze_with_llm(context, scope, action, adversarial, quiet)
+pub fn handle_llm_analyze(context: &AppContext, scope: ReportScopeArg, action: String, adversarial: Option<String>, thinking: Option<String>, quiet: bool) -> Result<()> {
+    handle_analyze_with_llm(context, scope, action, adversarial, thinking, quiet)
 }
 
-pub fn handle_analyze_with_llm(_context: &AppContext, scope: ReportScopeArg, action: String, adversarial: Option<String>, quiet: bool) -> Result<()> {
+pub fn handle_analyze_with_llm(_context: &AppContext, scope: ReportScopeArg, action: String, adversarial: Option<String>, thinking: Option<String>, quiet: bool) -> Result<()> {
     if !quiet {
         eprintln!("[analyze-with-llm] Running research action '{}'...", action);
     }
@@ -50,7 +50,8 @@ pub fn handle_analyze_with_llm(_context: &AppContext, scope: ReportScopeArg, act
             .build()
             .expect("failed to create tokio runtime");
         let context = AppContext::new(market_store::StorageConfig::default());
-        runtime.block_on(context.analyze_with_action(&action, scope.into(), adversarial_level))
+        let thinking_override = thinking.as_deref().map(|v| v == "on");
+        runtime.block_on(context.analyze_with_action(&action, scope.into(), adversarial_level, thinking_override))
     })
     .join()
     .expect("LLM analysis thread panicked")?;

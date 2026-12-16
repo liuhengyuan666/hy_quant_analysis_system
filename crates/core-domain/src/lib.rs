@@ -1,8 +1,11 @@
 pub mod calendar;
+pub mod l4;
 pub mod portfolio;
 pub mod research;
+pub mod state_policy;
 
-pub use portfolio::{AssetType, MappingQuality, PortfolioConfig, Position};
+pub use portfolio::{AssetType, MappingQuality, PortfolioConfig, Position, PositionRole};
+pub use state_policy::{GateProfile, StateLimits, StatePolicy, DEFAULT_MAX_HOLDINGS, LIVE_POLICY_ENV};
 
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
@@ -365,14 +368,15 @@ impl StrategyState {
         }
     }
 
+    /// Target exposure in percent, derived from the shared execution policy.
+    ///
+    /// This used to hardcode 0/20/60/100/30, duplicating
+    /// `backtest_engine::state_limits`. It now delegates to
+    /// [`StatePolicy::live`] so reports, the backtest and the live preclose
+    /// layer cannot drift apart again (G3). `live()` is identical to
+    /// [`StatePolicy::default`] unless `QUANT_STATE_POLICY` overrides it.
     pub fn recommended_position_pct(&self) -> f64 {
-        match self {
-            Self::NoTrade => 0.0,
-            Self::LeftProbe => 20.0,
-            Self::ConfirmAdd => 60.0,
-            Self::FullTrend => 100.0,
-            Self::DeRisk => 30.0,
-        }
+        StatePolicy::live().exposure_pct(self)
     }
 }
 
@@ -390,6 +394,23 @@ pub struct StrategyStateSnapshot {
     pub state_score: f64,
     pub transition_reason: String,
     pub recommended_position_pct: f64,
+}
+
+/// A published verdict that a later run overwrote.
+///
+/// `strategy_state` is append-only, so a recompute appends a second version and
+/// every reader resolves to the newest one. Without this record, a report for a
+/// date that was recomputed would appear to have always said the new thing —
+/// the reader would have no way to know their earlier decision was based on a
+/// different verdict.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StrategyRevision {
+    pub date: NaiveDate,
+    pub scope: String,
+    pub from_state: String,
+    pub to_state: String,
+    pub from_exposure_pct: f64,
+    pub to_exposure_pct: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
