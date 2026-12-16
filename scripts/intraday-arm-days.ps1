@@ -1,13 +1,18 @@
 ﻿param(
     [int]$Count = 10,
-    [datetime]$From = (Get-Date)
+    [datetime]$From = (Get-Date),
+    # Include $From itself when it is a trading day (the 14:00 launcher uses
+    # this so "today's 14:37 relay is still missing" can be repaired at 14:00).
+    [switch]$IncludeFrom
 )
 
-# List the next $Count A-share trading days strictly after $From (yyyy-MM-dd, one per line).
+# List the next $Count A-share trading days (yyyy-MM-dd, one per line).
+# Default: strictly after $From. With -IncludeFrom: starting at $From when it
+# is itself a trading day (weekend/holiday is still skipped).
 #
-# Used by the 14:37 phone relay's self-renewal step: one-time automations fire
-# with zero jitter, but they fire exactly once, so the relay keeps the next
-# $Count trading days armed. Trading day = Mon-Fri minus the dates in
+# Used by the one-time automations' self-renewal steps: one-time automations
+# fire with zero jitter, but they fire exactly once, so each run keeps the
+# next $Count trading days armed. Trading day = Mon-Fri minus the dates in
 # config/calendars/cn_holidays.json (the same rule as TradingCalendar::is_trading_day;
 # the JSON deliberately holds no weekend days and no 调休 workdays).
 #
@@ -49,7 +54,7 @@ if ($From.Date.Year -gt $maxYear) {
 }
 
 $days = New-Object System.Collections.Generic.List[string]
-$d = $From.Date.AddDays(1)
+if ($IncludeFrom) { $d = $From.Date } else { $d = $From.Date.AddDays(1) }
 while ($days.Count -lt $Count) {
     $dow = $d.DayOfWeek
     $key = $d.ToString("yyyy-MM-dd")

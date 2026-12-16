@@ -261,6 +261,27 @@ enum Command {
         #[arg(long)]
         log_dir: Option<std::path::PathBuf>,
     },
+    /// Resident pre-close session: wait until --at (Shanghai), then run the
+    /// same read-only intraday check and write the same artifact.
+    ///
+    /// Launched detached at 14:00 by `scripts/intraday-launch.ps1`; the timer
+    /// lives in the program so the launcher's automation turn can end at 14:00
+    /// without keeping a process attached to it. Exits with the same contract
+    /// codes as `intraday-check` (recorded in `session.log`).
+    IntradaySession {
+        #[arg(long, value_enum, default_value_t = ReportScopeArg::Global)]
+        scope: ReportScopeArg,
+        /// Shanghai trigger time, HH:MM or HH:MM:SS (default 14:30)
+        #[arg(long, default_value = "14:30")]
+        at: String,
+        #[arg(long)]
+        log_dir: Option<std::path::PathBuf>,
+        /// Window bounds in minutes of day; overridden only by tests.
+        #[arg(long, default_value_t = 14 * 60 + 20, hide = true)]
+        window_start_minute: u32,
+        #[arg(long, default_value_t = 15 * 60 + 5, hide = true)]
+        window_end_minute: u32,
+    },
     /// Check provider health and data completeness
     DataHealth,
 
@@ -526,6 +547,20 @@ fn main() -> Result<()> {
         Command::IntradayCheck { scope, log_dir } => {
             commands::intraday::handle_intraday_check(&context, scope.into(), log_dir)?
         }
+        Command::IntradaySession {
+            scope,
+            at,
+            log_dir,
+            window_start_minute,
+            window_end_minute,
+        } => commands::intraday::handle_intraday_session(
+            &context,
+            scope.into(),
+            &at,
+            log_dir,
+            window_start_minute,
+            window_end_minute,
+        )?,
         Command::DataHealth => commands::diagnostics::handle_data_health(&context)?,
 
         // Evidence & validation

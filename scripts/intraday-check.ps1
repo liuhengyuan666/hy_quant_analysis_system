@@ -3,8 +3,11 @@
     Run the read-only intraday discipline check and keep a dated log of it.
 
 .DESCRIPTION
-    Called by Windows Task Scheduler on weekdays at 14:35. This script owns the
-    *timing* policy; quant-cli owns the *judgement* and writes its own artifact.
+    Called by Windows Task Scheduler on weekdays at 14:35 as the fallback for
+    the resident 14:30 session. If a complete in-window artifact for today
+    already exists (exit 0 or 3), it records `skip-fresh-session` and leaves
+    it untouched. This script owns the *timing* policy; quant-cli owns the
+    *judgement* and writes its own artifact.
     Nothing here reads the portfolio, nothing here scores anything, and nothing
     here writes to ClickHouse - it starts one process and files what it said.
 
@@ -34,7 +37,9 @@ param(
     [switch]$IgnoreWindow,
     # Minute-of-day bounds. Overridable only so the skip path can be tested.
     [int]$WindowStartMinute = 14 * 60 + 20,
-    [int]$WindowEndMinute = 15 * 60 + 5
+    [int]$WindowEndMinute = 15 * 60 + 5,
+    # Artifact directory. Overridable for tests; defaults to reports/intraday.
+    [string]$LogDir
 )
 
 $ErrorActionPreference = "Stop"
@@ -43,7 +48,8 @@ $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $exe = Join-Path $root "target\release\quant-cli.exe"
-$logDir = Join-Path $root "reports\intraday"
+$logDir = $LogDir
+if (-not $logDir) { $logDir = Join-Path $root "reports\intraday" }
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 $runLog = Join-Path $logDir "run.log"
 
@@ -87,6 +93,37 @@ $windowEnd = $WindowEndMinute
 if (-not $IgnoreWindow -and ($minutes -lt $windowStart -or $minutes -gt $windowEnd)) {
     Write-Skip "skipped-outside-window" "未校验：本次运行在 14:20-15:05 窗口之外（$stamp），没有盘中结论"
     exit 0
+}
+
+# --- Fallback guard -----------------------------------------------------------
+# A resident `intraday-session` started at 14:00 fires the same check itself at
+# 14:30. This 14:35 task is the fallback for the day that launch did not happen.
+# If today's artifact already holds a *complete* verdict (exit 0 clean or
+# exit 3 triggered) stamped inside the window, do nothing: the fallback must
+# not overwrite the 14:30 result with a second reading five minutes later.
+# exit 2 (unverified) is deliberately NOT treated as fresh - retrying a failed
+# feed read at 14:35 is exactly what the fallback is for.
+if (-not $IgnoreWindow -and (Test-Path $logFile)) {
+    $freshText = [System.IO.File]::ReadAllText($logFile, [System.Text.Encoding]::UTF8)
+    $freshHead = [regex]::Match(
+        $freshText, '(?m)^#\s*intraday-check\s+(\d{4}-\d{2}-\d{2})\s+(\d{2}):(\d{2}):(\d{2})')
+    $freshResult = [regex]::Match(
+        $freshText, '(?m)^#\s*result:\s*(\S+)\s*\(exit\s+(\d+)\)')
+    if ($freshHead.Success -and $freshResult.Success -and $freshHead.Groups[1].Value -eq $today) {
+        $freshMinute = ([int]$freshHead.Groups[2].Value) * 60 + ([int]$freshHead.Groups[3].Value)
+        $freshCode = [int]$freshResult.Groups[2].Value
+        if ($freshMinute -ge $WindowStartMinute -and $freshMinute -le $WindowEndMinute -and
+            ($freshCode -eq 0 -or $freshCode -eq 3)) {
+            $firstLine = "(无输出)"
+            if (Test-Path $latestFile) {
+                $firstLine = ([System.IO.File]::ReadAllText($latestFile, [System.Text.Encoding]::UTF8)).Trim()
+                if ($firstLine.Length -eq 0) { $firstLine = "(无输出)" }
+            }
+            Write-RunLog "$stamp | code=$freshCode/skip-fresh-session | $firstLine"
+            if ($freshCode -eq 3) { exit 3 }
+            exit 0
+        }
+    }
 }
 
 if (-not (Test-Path $exe)) {

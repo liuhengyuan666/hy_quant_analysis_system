@@ -102,6 +102,12 @@ if ($headerTime -lt $windowStart) {
     Write-Unverified ("今天的产物时点是 " + $headerTime.ToString("HH:mm:ss") +
         "，早于 14:20 校验窗口，不是 14:35 的盘中快照。")
 }
+# Still inside today, but past the close / action window: a 16:00 artifact is
+# a retroactive reading, not the snapshot the phone relay exists to deliver.
+if ((($headerTime.Hour * 60) + $headerTime.Minute) -gt (15 * 60 + 5)) {
+    Write-Unverified ("今天的产物时点是 " + $headerTime.ToString("HH:mm:ss") +
+        "，晚于 15:05 校验窗口，不是盘中可执行的快照。")
+}
 
 $resultMatch = [regex]::Match($text, '(?m)^#\s*result:\s*(\S+)\s*\(exit\s+(\d+)\)')
 if (-not $resultMatch.Success) {

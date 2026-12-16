@@ -234,7 +234,7 @@ Calling `python -c <multi-line code>` from PS 5.1 where the code contained doubl
 Windows PowerShell 5.1 rebuilds the native command line and drops embedded `"` in arguments unless escaped; single quotes survive.
 
 ### Solution
-Put the code in a file (`scripts/intraday-relay-coverage.py <db> <day>`) and pass only paths/ASCII args. Keep its output ASCII too - PS 5.1 decodes native stdout with the OEM code page (936).
+Put the code in a separate `.py` file and pass only paths/ASCII args (the earlier `scripts/intraday-relay-coverage.py` was one such helper, later removed with the 14:00 preflight; the rule stands). Keep its output ASCII too - PS 5.1 decodes native stdout with the OEM code page (936).
 
 ### Prevention
 No inline `-c` code with quotes from PowerShell; if a script must emit text for PS to parse, emit ASCII key=value lines.
@@ -248,7 +248,35 @@ Registering `HY-Quant-IntradayPreflight` from the WorkBuddy session failed with 
 Creating a task in the root Task Scheduler folder needs elevation on this machine. The `schtasks.exe` fallback is rejected by the command security rules and `Schedule.Service` COM instantiation is blocked, so there is no non-elevated path.
 
 ### Solution
-Run `scripts\install-intraday-task.ps1` and `scripts\install-intraday-preflight-task.ps1` from an elevated PowerShell window. Also note `Register-ScheduledTask` emits a non-terminating error here: a script with `$ErrorActionPreference = "Stop"` must treat the result as fatal, and a "register ok" print after a swallowed error is a lie - verify with `Get-ScheduledTask`.
+Run `scripts\install-intraday-task.ps1` from an elevated PowerShell window. Also note `Register-ScheduledTask` emits a non-terminating error here: a script with `$ErrorActionPreference = "Stop"` must treat the result as fatal, and a "register ok" print after a swallowed error is a lie - verify with `Get-ScheduledTask`.
 
 ### Prevention
 Check elevation before promising a scheduled-task install, and confirm the task exists with `Get-ScheduledTask -TaskName ...` afterwards.
+
+## Trap: Hand-Copied Automation Prompts Drift and scheduled_at Can Be Off by an Hour
+
+### Context
+Arming the 10 launcher automations `盘中校验程序启动 14:00 · <date>` via `automation_update` mode=create, 7 of the 10 stored prompts silently lost the phrase `对每个日期，` ("其余 9 个未来日期：对每个日期，" became "其余 9 个未来日期："), and the 2026-12-29 row was created with `scheduledAt=2026-12-29T15:00:00` instead of `T14:00:00`. Every call looked like a faithful copy of the ~1.6k-character prompt; nothing errored.
+
+### Root Cause
+The automation API takes the prompt as an inline string and has no "read from file" parameter, so a long CJK prompt is retyped 10 times by the model. Small omissions are invisible in the response and the schedule is a separate hand-typed field in the same tool call.
+
+### Solution
+After creating/updating rows, run a read-only sqlite check against `~/.workbuddy/workbuddy.db`: for each ACTIVE once row compare `prompt.strip()` with `scripts/intraday-session-prompt.md` / `scripts/intraday-forward-prompt.md` and `scheduled_at` with the `scripts/intraday-arm-days.ps1` output. Fix mismatches with `automation_update mode=update` (resend the exact full prompt, and `scheduledAt` where wrong). All 20 rows were verified equal and at `T14:00:00` / `T14:37:00` before leaving.
+
+### Prevention
+Treat the repo file as the source of truth and the database as a copy that must be diffed after every create: `prompt` is not free text to improvise, and `scheduleType=once` rows earned two separate silent typos on their first arming. If a prompt grows long, check it programmatically in the same session.
+
+## Trap: Every WorkBuddy Automation Pushes Its Final Reply to the Phone - Including a 14:00 Launcher
+
+### Context
+The 14:37 relay is driven by a once automation whose final reply is the verdict, so WorkBuddy pushes it to the phone (`conversation-sync/notify/push`; a 23:37 throwaway test also produced a push 10 s after finishing). The new 14:00 launcher automation is the same kind, and its final reply is `盘中校验程序已启动，14:30 自动校验` - that text is a second phone notification each trading day before the real verdict.
+
+### Root Cause
+Automation delivery is the agent's final reply; there is no silent mode exposed in `automation_update`, and `push_to_wechat`/`push_to_wecom_bot` are unrelated bot fields.
+
+### Solution
+Accept the brief 14:00 push as the launch receipt, or move the 14:00 launch leg to the OS Task Scheduler (run `scripts\intraday-launch.ps1` at 14:00 and delete the 14:00 automation class) while keeping the 14:37 relay. The launcher prompt deliberately limits its final reply to one calm line - never let it echo logs or analysis, because all of it goes to the phone.
+
+### Prevention
+When designing any new automation, decide what its final reply should say on the phone before deciding what it does; a "launch only" task still has a visible last line.

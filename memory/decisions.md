@@ -1128,6 +1128,29 @@ The message is written to `reports/intraday/forward-<date>.txt` in UTF-8 while t
 
 **Tags:** rv2, intraday, relay, no-stale-artifact, no-model-interpretation, exit-code-contract
 
+## ADR-122: The Pre-Close Timer Lives in a Resident Session; WorkBuddy Launches It at 14:00, the 14:35 OS Task Is Only Fallback
+
+**Status:** Accepted (supersedes ADR-121 item 3, and the "14:35 stays OS-scheduled, nothing new in the binary" part of item 4)
+
+### Context
+ADR-121 put the 14:37 relay on one-time automations (zero jitter) but kept the 14:35 check on the OS task and added a 14:00 preflight. The operator then clarified the intended architecture: WorkBuddy at 14:00 launches the quant program body, and the program's own timer fires the pre-close analysis at 14:30 - not a 14:00 preflight that exits. ADR-121 had rejected a resident wait for sleep/wake risk, but the launcher leg is a WorkBuddy agent turn that must end; something has to stay alive between 14:00 and 14:30, and the operator chose the program.
+
+### Decision
+1. New CLI `intraday-session` (default `--at 14:30`, Shanghai; hidden `--window-start-minute` / `--window-end-minute` overrides for tests only, default 14:20-15:05). Calendar gate first: a non-trading day writes the same `not-applicable` artifact and exits 4 without waiting. Otherwise it sleeps in 15 s slices re-reading the wall clock, then calls the same `perform_check` as `intraday-check` (extracted so verdict string and exit code still derive from one source). It writes the same `<date>.txt` / `latest.txt` plus `session.log` (`armed / fire / done | code=... verdict=...`, or `missed-window / not-applicable / error`).
+2. `scripts/intraday-launch.ps1` (UTF-8 BOM): calendar + binary check, then `Start-Process -WindowStyle Hidden -PassThru` detached `quant-cli.exe intraday-session --at 14:30`, returning at once with one ASCII line (`ok: launched pid=... at=14:30`, `holiday`, `calendar-expired`, `binary-missing`). No stream redirection: avoids the PS 5.1 redirected-stdout OEM 936 mojibake and the env-dictionary collision (`HTTPS_PROXY` vs `https_proxy`). Verified live 2026-12-16 08:02:44: launcher returned in 433 ms, the detached child survived the tool call ending, fired at 08:03:34 with `late_ms=0`, wrote an `exit 2` unverified artifact (pre-market quotes dated yesterday, correctly 未校验 not 无触发) and `session.log`.
+3. New WorkBuddy once automations `盘中校验程序启动 14:00 · <date>` at 14:00, armed for 2026-12-16..12-29 (10 rows), prompt verbatim from `scripts/intraday-session-prompt.md`. Each run renews the next 10 trading days for BOTH kinds (14:00 launch and 14:37 relay) via `scripts/intraday-arm-days.ps1 -IncludeFrom -Count 10` (new `-IncludeFrom` switch). Today's first row only repairs today's 14:37 relay and never creates a second 14:00 launcher. The 14:37 relay prompt file is unchanged so the existing 10 relay rows remain verbatim.
+4. `scripts/intraday-check.ps1` (14:35 OS task `HY-Quant-IntradayCheck`, unchanged registration) is now the fallback: it parses today's artifact header; if a complete verdict (`exit 0` or `exit 3`) is already stamped inside the window, it records `code=N/skip-fresh-session` in `run.log` and exits with that code without overwriting. `exit 2` is deliberately not fresh: retrying a failed feed read at 14:35 is what the fallback is for. Outside the window it still only writes the skip note.
+5. `scripts/intraday-forward.ps1` also rejects an artifact stamped after 15:05: an after-close reading is not an actionable in-session snapshot.
+6. The unregistered preflight files (`scripts/intraday-preflight.ps1`, `scripts/intraday-relay-coverage.py`, `scripts/install-intraday-preflight-task.ps1`) are removed: the operator's 14:00 leg is the launcher, not a preflight.
+
+### Consequences
+- Chain: WorkBuddy once 14:00 (zero jitter) -> detached session fires 14:30 -> OS 14:35 skips if complete / retries if unverified or missing -> WorkBuddy once 14:37 forwards. Two trigger paths, one verdict per day.
+- Every WorkBuddy automation pushes its final reply to the phone, so the 14:00 launcher adds a daily `盘中校验程序已启动，14:30 自动校验` notification before the 14:37 verdict (two pushes/day). If unwanted, move the 14:00 launch to the OS scheduler (run `intraday-launch.ps1` from Task Scheduler at 14:00) and delete the 14:00 automation class.
+- Suspend across 15:05 logs `missed-window` and leaves any artifact alone; a process killed between 14:00 and 14:30 leaves `armed` without `done` and the 14:35 fallback still checks.
+- The 10-trading-day renewal chain remains the single point of failure for the 14:37 push; Plan A (direct push channel, no WorkBuddy/agent) remains the terminal fix when a token exists.
+
+**Tags:** rv2, intraday, resident-session, internal-timer, fallback, once-automation, launch
+
 ## ADR-121: Delivery Uses One-Time Automations; the Relay Renews Itself, a 14:00 Preflight Guards the Delivery Leg
 
 **Status:** Accepted
